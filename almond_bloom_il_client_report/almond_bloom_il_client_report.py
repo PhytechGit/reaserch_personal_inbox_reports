@@ -20,30 +20,30 @@
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## 0 · Put the model repo on the path  (run first)
+# MAGIC ## 0 · Install the model from git  (runs at notebook/job start; restarts Python)
 # MAGIC
-# MAGIC `almond_bloom_forecast` is a **private** repo, so `%pip install git+https://…` can't authenticate
-# MAGIC from the cluster and fails with `No matching distribution found for almond_bloom`. Instead, add the
-# MAGIC repo once under **Databricks Repos** (uses the workspace's linked GitHub creds — no token in the
-# MAGIC notebook) and this cell puts it on `sys.path`:
+# MAGIC `almond_bloom_forecast` is a **private** repo, so a plain `%pip install git+https://…` can't
+# MAGIC authenticate and fails with `No matching distribution found for almond_bloom`. The install below
+# MAGIC reads a GitHub token from an environment variable so it runs unattended (interactive **and** as a
+# MAGIC scheduled Job) with nothing to click first.
 # MAGIC
-# MAGIC 1. Left sidebar → **Workspace → Repos → (your user) → Add Repo**
-# MAGIC 2. URL `https://github.com/PhytechGit/almond_bloom_forecast`, branch **`develop`** → Create.
-# MAGIC 3. Run this cell. To pick up new commits later: open the repo in Repos → **Pull**.
+# MAGIC **One-time setup (done once, not per run):**
+# MAGIC 1. Create a GitHub PAT with read access to `PhytechGit` and store it in a Databricks secret:
+# MAGIC    `databricks secrets create-scope github` then `databricks secrets put-secret github pat`.
+# MAGIC 2. On the cluster (or the Job's cluster): **Advanced → Environment variables** →
+# MAGIC    `GITHUB_PAT={{secrets/github/pat}}`. Databricks redacts secret-backed env vars from logs, so the
+# MAGIC    token never appears in output. (Change the scope/key names to match your workspace.)
+# MAGIC
+# MAGIC The `${GITHUB_PAT}` below is expanded by `%pip` from that env var — the literal token is never in
+# MAGIC the notebook. Pin `@develop` to a tag/commit for a reproducible Job.
 
 # COMMAND ----------
 
-import sys, os, glob
-_cands = sorted(glob.glob("/Workspace/Repos/**/almond_bloom_forecast", recursive=True))
-assert _cands, ("Add PhytechGit/almond_bloom_forecast under Databricks Repos (branch develop), then re-run "
-                "this cell. See the markdown above.")
-REPO_ROOT = _cands[0]
-if REPO_ROOT not in sys.path:
-    sys.path.insert(0, REPO_ROOT)
-# load_model() reads params via importlib.resources; point it at the repo's registry explicitly so it
-# resolves whether the package is pip-installed or imported from a Repos path.
-os.environ.setdefault("ALMOND_BLOOM_REGISTRY", os.path.join(REPO_ROOT, "almond_bloom", "params"))
-print(f"almond_bloom repo on path: {REPO_ROOT}")
+# MAGIC %pip install --quiet "git+https://${GITHUB_PAT}@github.com/PhytechGit/almond_bloom_forecast.git@develop"
+
+# COMMAND ----------
+
+# MAGIC dbutils.library.restartPython()
 
 # COMMAND ----------
 
