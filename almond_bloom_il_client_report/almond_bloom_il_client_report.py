@@ -69,7 +69,6 @@ dbutils.widgets.text("catalog", "prod", "Data catalog (prod, or phytech_dev_<id>
 dbutils.widgets.text("exclude_companies", "", "Company names/ids to skip (comma-separated; e.g. trials)")
 dbutils.widgets.text("only_companies", "", "Limit to these company names/ids (blank = all IL almond clients)")
 dbutils.widgets.dropdown("preview_reports", "1", ["0", "1", "3"], "Reports to preview in §5 (0 = none, fastest)")
-dbutils.widgets.dropdown("n_workers", "4", ["1", "2", "4", "8"], "Parallel processes in §4 (1 = off)")
 
 import math, datetime as dt
 import numpy as np, pandas as pd
@@ -78,7 +77,6 @@ ENV            = dbutils.widgets.get("env").strip().lower()
 DRY_RUN        = dbutils.widgets.get("dry_run").strip().lower() not in ("false", "0", "no")
 SEND_TO_GROWER = dbutils.widgets.get("send_to_grower").strip().lower() in ("true", "1", "yes")
 PREVIEW_REPORTS = int(dbutils.widgets.get("preview_reports"))
-N_WORKERS      = int(dbutils.widgets.get("n_workers"))
 EXTRA_EMAILS   = [e.strip().lower() for e in dbutils.widgets.get("extra_emails").replace(";", ",").split(",") if e.strip()]
 CATALOG        = dbutils.widgets.get("catalog").strip() or "prod"
 G              = f"{CATALOG}.gold"
@@ -231,7 +229,7 @@ AREA_GROWERS = {aid: sorted(set(rcp[rcp.area_id == aid].email)) for aid in set(r
 
 # One forecast per area per season (all cultivars), using the git model (IL).
 # area_reports[aid][season] = {area_id, area_name, fc, ov, region}. Seasons are per-area (each area's own weather span).
-# Areas are independent, so they run in parallel processes (n_workers widget; 1 = no multiprocessing).
+# Runs in one process: a Databricks run with joblib worker processes had not finished after 40 minutes.
 import time
 
 def forecast_area(aid, at):
@@ -266,16 +264,11 @@ def forecast_area(aid, at):
 _t0 = time.time()
 _by_area = dict(tuple(temps.groupby("area_id")))
 _jobs = [(aid, _by_area.get(aid, temps.iloc[:0])) for aid in ALL_AREA_IDS]
-_res = None
-if N_WORKERS > 1 and len(_jobs) > 1:
-    try:                                                   # fresh worker processes (joblib/loky), not forks of the notebook
-        from joblib import Parallel, delayed
-        _res = Parallel(n_jobs=N_WORKERS, backend="loky", timeout=600)(delayed(forecast_area)(*j) for j in _jobs)
-    except Exception as e:
-        print(f"⚠ multiprocessing failed ({type(e).__name__}: {str(e)[:200]}); running in one process instead")
-_mode = f"{N_WORKERS} processes" if _res is not None else "one process"
-if _res is None:
-    _res = [forecast_area(*j) for j in _jobs]
+_res = []
+for i, _job in enumerate(_jobs, 1):
+    _res.append(forecast_area(*_job))
+    if i in (1, 5) or i % 10 == 0:                         # progress, so a slow run shows early
+        print(f"  {i}/{len(_jobs)} areas · {time.time() - _t0:.1f} s", flush=True)
 
 area_reports = {aid: r[0] for (aid, _), r in zip(_jobs, _res)}
 AREA_REGION  = {aid: "IL" for aid in ALL_AREA_IDS}
@@ -284,7 +277,7 @@ AREA_PREP    = {aid: r[2] for (aid, _), r in zip(_jobs, _res) if r[0]}
 AREA_CHILL   = {(aid, season): th for (aid, _), r in zip(_jobs, _res) for season, th in r[3].items()}
 AREAS_WITH_DATA = [aid for aid in ALL_AREA_IDS if area_reports[aid]]
 print(f"{len(AREAS_WITH_DATA)}/{len(ALL_AREA_IDS)} areas produced a forecast; {len(errors)} season-level errors "
-      f"({time.time() - _t0:.1f} s, {_mode})")
+      f"({time.time() - _t0:.1f} s)")
 assert AREAS_WITH_DATA, "No area produced a forecast. First errors: " + str(errors[:5])
 
 # COMMAND ----------
