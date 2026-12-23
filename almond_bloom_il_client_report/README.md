@@ -24,8 +24,10 @@ Databricks notebook that builds **one almond-bloom forecast report per Israeli c
 2. Cluster / Job cluster → **Advanced → Environment variables** → `GITHUB_PAT={{secrets/github/pat}}`.
 - **Discover IL almond clients** — every area with an Almond project, mapped
   **area → owner user → company**, kept where the company is an IL `salesforce_account_type = Customer`
-  and `test_account = false`, grouped by client. `only_companies` / `exclude_companies` widgets
-  narrow the run (e.g. drop research/trial accounts). Areas with no almond data in the 365 days
+  and `test_account = false`, grouped by client. The `clients` widget picks who
+  gets a report: `All`, or one or more clients from a fixed list (`CLIENT_IDS` in §1; add an id there to offer
+  a new client). §3 names active almond clients that aren't on the list. `exclude_companies` drops companies,
+  by default the trial, research and vendor accounts. Areas with no almond data in the 365 days
   before the issue date are skipped (`ACTIVE_DAYS` in §1) and listed in §3.
 - **Forecast** every almond area × season with the git IL model (50% bloom, 10–80% window, overlap).
 - **One report per client** — the client's almond areas become **tabs** in a single report; each
@@ -40,10 +42,10 @@ All recipients are validated as Phytoweb users before publishing.
 
 ## Running it (follow the publish-customer-report skill)
 1. Keep `dry_run = true`, `env = dev`. For a safe test, untick `send_to_grower` and put your own
-   address in `extra_emails`.
+   address in `extra_emails`. Pick one client in `clients`.
 2. Run all → check the DEV Personal Area.
 3. Only after an explicit OK: `env = prod`, `send_to_grower = true`, `dry_run = false`.
 
 ## Widgets
 `env`, `dry_run`, `send_to_grower`, `extra_emails`, `issue_date`, `catalog`,
-`exclude_companies`, `only_companies`, `preview_reports` (reports drawn in §5; `0` is fastest).
+`clients`, `exclude_companies`, `preview_reports` (reports drawn in §5; `0` is fastest).

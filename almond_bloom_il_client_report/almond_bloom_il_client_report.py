@@ -13,8 +13,8 @@
 # MAGIC - **Model:** imported from the git repo `PhytechGit/almond_bloom_forecast` (§0 `%pip`), so it tracks the
 # MAGIC   released IL model — not a vendored copy.
 # MAGIC - **Scope:** areas with an Almond project, owned by an IL company whose `salesforce_account_type = Customer`
-# MAGIC   and `test_account = false`. Grouped by client (area owner → company). Use `only_companies` / `exclude_companies`
-# MAGIC   to narrow (e.g. drop research/trial accounts).
+# MAGIC   and `test_account = false`. Grouped by client (area owner → company). Pick them in the `clients` widget
+# MAGIC   (`All` = every client in `CLIENT_IDS`, §1). `exclude_companies` drops companies, by default the trial/research accounts.
 # MAGIC   Areas with no almond data in the last `ACTIVE_DAYS` (365) days are skipped and listed in §3.
 # MAGIC - **Recipients (per client):** the client's **growers** (users with role `client`) attached to those areas
 # MAGIC   (tick `send_to_grower`), plus any `extra_emails` (added to every client). All must be Phytoweb users (checked in §7).
@@ -67,11 +67,10 @@ dbutils.widgets.dropdown("send_to_grower", "true", ["true", "false"], "Send to e
 dbutils.widgets.text("extra_emails", "", "Additional recipient emails (added to every client)")
 dbutils.widgets.text("issue_date", "", "Issue date YYYY-MM-DD (blank = today)")
 dbutils.widgets.text("catalog", "prod", "Data catalog (prod, or phytech_dev_<id>)")
-dbutils.widgets.text("exclude_companies", "", "Company names/ids to skip (comma-separated; e.g. trials)")
-dbutils.widgets.text("only_companies", "", "Limit to these company names/ids (blank = all IL almond clients)")
+dbutils.widgets.text("exclude_companies", "404,608,704,731,995,7270,9824,151179", "Company names/ids to skip (comma-separated; e.g. trials)")
 dbutils.widgets.dropdown("preview_reports", "1", ["0", "1", "3"], "Reports to preview in §5 (0 = none, fastest)")
 
-import math, datetime as dt
+import math, re, datetime as dt
 import numpy as np, pandas as pd
 
 ENV            = dbutils.widgets.get("env").strip().lower()
@@ -89,9 +88,29 @@ def _current_season(d): return d.year + 1 if (d.month, d.day) >= (11, 1) else d.
 CURRENT_SEASON = _current_season(ISSUE)
 EXCLUDE_COMPANIES = [x.strip() for x in dbutils.widgets.get("exclude_companies").replace(";", ",").split(",") if x.strip()]
 ACTIVE_DAYS       = 365      # skip areas whose latest almond data is older than this many days before the issue date
-ONLY_COMPANIES    = [x.strip() for x in dbutils.widgets.get("only_companies").replace(";", ",").split(",") if x.strip()]
+
+# The clients a report can go to: IL customers with almond data in the last year, without trials, research centers and
+# vendors (reviewed 23 Dec 2026). Add a company id here to offer a new client. Names are looked up, because this
+# repo is public and they shouldn't be stored in it.
+CLIENT_IDS = [149, 152, 169, 208, 225, 244, 361, 397, 558, 673, 675, 794, 863, 864, 928, 1118, 1120, 1176, 1570, 1988,
+              2179, 2354, 2580, 3122, 4160, 5472, 7665, 7961, 7963, 7969, 8194, 8652, 8953, 9907, 13065, 13906, 13918,
+              14258, 15177, 15246, 22744, 36042, 44127, 52806, 69108]
+_names = {r.company_id: r.company_name for r in spark.sql(
+    f"SELECT company_id, company_name FROM {G}.gold_dim_unified_companies "
+    f"WHERE company_id IN ({','.join(map(str, CLIENT_IDS))})").collect()}
+# the widget returns its choices joined by commas, so a label can't contain one
+_labels = sorted(f"{(_names.get(i) or 'company').replace(',', ' ').strip()} ({i})" for i in CLIENT_IDS)
+dbutils.widgets.multiselect("clients", "All", ["All"] + _labels, "Clients to receive the report")
+_picked = [int(m.group(1)) for x in dbutils.widgets.get("clients").split(",") if (m := re.search(r"\((\d+)\)\s*$", x))]
+_all    = "All" in [x.strip() for x in dbutils.widgets.get("clients").split(",")]
+assert _picked or _all, "Choose at least one client (or All) in the 'clients' widget."
+try: _old = dbutils.widgets.get("only_companies").strip()    # left over in notebooks opened before the clients widget
+except Exception: _old = ""
+assert not _old, "only_companies is no longer used. Clear it (or remove the widget) and pick from the 'clients' widget."
+SELECTED_IDS = set(_picked) or set(CLIENT_IDS)              # specific clients win if All is still ticked too
 print(f"env={ENV}  dry_run={DRY_RUN}  issue={ISSUE}  current_season={CURRENT_SEASON}  catalog={CATALOG}")
-print(f"send_to_grower={SEND_TO_GROWER}  extra_emails={EXTRA_EMAILS}  exclude={EXCLUDE_COMPANIES}  only={ONLY_COMPANIES}")
+print(f"send_to_grower={SEND_TO_GROWER}  extra_emails={EXTRA_EMAILS}  exclude={EXCLUDE_COMPANIES}")
+print(f"clients: {'All' if not _picked else [_names.get(i, i) for i in _picked]} ({len(SELECTED_IDS)})")
 
 # COMMAND ----------
 
@@ -167,7 +186,7 @@ def _match(cid, cname, wanted):
     """Is this company in the list? Numbers match company ids, anything else matches part of the name."""
     return any(str(cid) == w if w.isdigit() else w in (cname or "") for w in wanted)
 
-def get_almond_areas(issue=ISSUE, active_days=ACTIVE_DAYS, only=ONLY_COMPANIES, exclude=EXCLUDE_COMPANIES):
+def get_almond_areas(issue=ISSUE, active_days=ACTIVE_DAYS, exclude=EXCLUDE_COMPANIES):
     """(areas, skipped): one row per almond area of an IL customer: company_id, company_name, area_id, area_name, last_almond.
     `skipped` holds the areas with no almond data in the `active_days` days before `issue`."""
     areas = query_pandas(f"""
@@ -190,13 +209,18 @@ SELECT ac.company_id, c.company_name, ac.area_id, ac.area_name, ac.last_almond
 FROM area_company ac JOIN {G}.gold_dim_unified_companies c ON c.company_id=ac.company_id
 ORDER BY c.company_name, ac.area_id
 """)
-    keep = [(not only or _match(r.company_id, r.company_name, only)) and not _match(r.company_id, r.company_name, exclude)
-            for r in areas.itertuples()]
+    keep = [not _match(r.company_id, r.company_name, exclude) for r in areas.itertuples()]
     areas = areas[pd.Series(keep, index=areas.index, dtype=bool)]
     inactive = pd.to_datetime(areas.last_almond) < pd.Timestamp(issue) - pd.Timedelta(days=active_days)
     return areas[~inactive].reset_index(drop=True), areas[inactive].reset_index(drop=True)
 
 hier, skipped = get_almond_areas()
+unlisted = hier[~hier.company_id.isin(CLIENT_IDS)].drop_duplicates("company_id")
+if len(unlisted):
+    print("active almond clients that are not in CLIENT_IDS (§1), so they get no report: "
+          + ", ".join(f"{r.company_name} ({r.company_id})" for r in unlisted.itertuples()))
+hier    = hier[hier.company_id.isin(SELECTED_IDS)].reset_index(drop=True)
+skipped = skipped[skipped.company_id.isin(SELECTED_IDS)]
 if len(skipped):
     print(f"skipped {len(skipped)} area(s) with no almond data in the {ACTIVE_DAYS} days before {ISSUE}:")
     for r in skipped.itertuples():
@@ -205,9 +229,12 @@ if len(skipped):
 CLIENTS = [{"company_id": int(cid), "company_name": g.company_name.iloc[0],
             "area_ids": sorted(int(a) for a in g.area_id.unique())}
            for cid, g in hier.groupby("company_id")]
+_missing = SELECTED_IDS - {c["company_id"] for c in CLIENTS}
+if _missing:
+    print("⚠ selected, but no active almond area:", ", ".join(f"{_names.get(i, 'company')} ({i})" for i in sorted(_missing)))
 CLIENTS.sort(key=lambda c: (-len(c["area_ids"]), c["company_name"]))
 ALL_AREA_IDS = sorted({a for c in CLIENTS for a in c["area_ids"]})
-assert ALL_AREA_IDS, "No IL almond customer areas found (check the filters)."
+assert ALL_AREA_IDS, "No IL almond customer areas found for the selected clients (check the clients and exclude_companies widgets)."
 print(f"{len(CLIENTS)} IL almond client(s), {len(ALL_AREA_IDS)} almond area(s)")
 
 ids_sql = ",".join(str(a) for a in ALL_AREA_IDS)
@@ -919,7 +946,7 @@ print(f"{len(CLIENT_REPORTS)} client report(s) built in {time.time() - _t0:.1f} 
 for r in CLIENT_REPORTS:
     print(f"  • {r['company_name']}: {len(r['area_ids'])} area(s), {len(r['html'])/1024:.0f} KB")
 # Previews are heavy to draw (about 0.4 MB per area, sent to the browser), so the preview_reports widget limits them.
-# The smallest reports are shown; to preview a specific client, set only_companies.
+# The smallest reports are shown; to preview a specific client, pick it in the clients widget.
 for r in sorted(CLIENT_REPORTS, key=lambda r: len(r["html"]))[:PREVIEW_REPORTS]:
     print(f"preview: {r['company_name']}")
     displayHTML(r["html"])
