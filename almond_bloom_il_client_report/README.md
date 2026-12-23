@@ -23,7 +23,7 @@ Databricks notebook that builds **one almond-bloom forecast report per Israeli c
    `databricks secrets put-secret github pat`.
 2. Cluster / Job cluster → **Advanced → Environment variables** → `GITHUB_PAT={{secrets/github/pat}}`.
 - **Discover IL almond clients** — every area with an Almond project, mapped
-  **area → owner user → company**, kept where the company is an IL `salesforce_account_type = Customer`
+  **area → the company on its latest almond projects**, kept where the company is an IL `salesforce_account_type = Customer`
   and `test_account = false`, grouped by client. The `clients` widget picks who
   gets a report: `All`, or one or more clients from a fixed list (`CLIENT_IDS` in §1; add an id there to offer
   a new client). §3 names active almond clients that aren't on the list. `exclude_companies` drops companies,
