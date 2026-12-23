@@ -8,7 +8,9 @@ Databricks notebook that builds **one almond-bloom forecast report per Israeli c
 - **§0 Model from git** — the model repo
   [`PhytechGit/almond_bloom_forecast`](https://github.com/PhytechGit/almond_bloom_forecast)
   is a **private** repo, so §0 installs it at runtime with
-  `%pip install "git+https://${GITHUB_PAT}@github.com/PhytechGit/almond_bloom_forecast.git@develop"`.
+  `%pip install --no-deps "git+https://${GITHUB_PAT}@github.com/PhytechGit/almond_bloom_forecast.git@develop"`
+  (`--no-deps`: the model needs only numpy/pandas, already on the cluster — this avoids a conflict with
+  Databricks' injected `immutable-package-constraints.txt`).
   `GITHUB_PAT` comes from a Databricks secret via a cluster/Job env var
   (`GITHUB_PAT={{secrets/github/pat}}`), so the notebook runs unattended (interactive and as a Job)
   with the token redacted from logs and never written in the notebook. The report tracks the released
