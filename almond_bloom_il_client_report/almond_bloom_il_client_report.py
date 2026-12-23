@@ -233,7 +233,7 @@ errors = []
 for aid in ALL_AREA_IDS:
     at  = temps[temps.area_id == aid]
     obs = at[~at["is_forecast"].fillna(False).astype(bool)]
-    seasons = sorted((s for s in (set(available_seasons(obs[["date"]])) | {CURRENT_SEASON})
+    seasons = sorted((s for s in (set(available_seasons(obs[["date"]]) if len(obs) else []) | {CURRENT_SEASON})
                       if CURRENT_SEASON - 7 <= s <= CURRENT_SEASON), reverse=True)
     for season in seasons:
         try:
