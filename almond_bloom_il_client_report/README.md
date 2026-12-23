@@ -45,4 +45,5 @@ All recipients are validated as Phytoweb users before publishing.
 
 ## Widgets
 `env`, `dry_run`, `send_to_grower`, `extra_emails`, `issue_date`, `catalog`,
-`exclude_companies`, `only_companies`, `preview_reports` (reports drawn in §5; `0` is fastest).
+`exclude_companies`, `only_companies`, `preview_reports` (reports drawn in §5; `0` is fastest),
+`n_workers` (parallel processes in §4; `1` turns multiprocessing off).
