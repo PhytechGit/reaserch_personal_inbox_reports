@@ -20,12 +20,26 @@
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## 0 · Install the model from git  (run first; restarts Python)
+# MAGIC ## 0 · Install the model from git  (runs at notebook/job start; restarts Python)
+# MAGIC
+# MAGIC `almond_bloom_forecast` is a **private** repo, so a plain `%pip install git+https://…` can't
+# MAGIC authenticate and fails with `No matching distribution found for almond_bloom`. The install below
+# MAGIC reads a GitHub token from an environment variable so it runs unattended (interactive **and** as a
+# MAGIC scheduled Job) with nothing to click first.
+# MAGIC
+# MAGIC **One-time setup (done once, not per run):**
+# MAGIC 1. Create a GitHub PAT with read access to `PhytechGit` and store it in a Databricks secret:
+# MAGIC    `databricks secrets create-scope github` then `databricks secrets put-secret github pat`.
+# MAGIC 2. On the cluster (or the Job's cluster): **Advanced → Environment variables** →
+# MAGIC    `GITHUB_PAT={{secrets/github/pat}}`. Databricks redacts secret-backed env vars from logs, so the
+# MAGIC    token never appears in output. (Change the scope/key names to match your workspace.)
+# MAGIC
+# MAGIC The `${GITHUB_PAT}` below is expanded by `%pip` from that env var — the literal token is never in
+# MAGIC the notebook. Pin `@develop` to a tag/commit for a reproducible Job.
 
 # COMMAND ----------
 
-# MAGIC %pip install "git+https://github.com/PhytechGit/almond_bloom_forecast.git@develop"
-# MAGIC # Private repo → token: git+https://<token>@github.com/PhytechGit/almond_bloom_forecast.git@<ref> ; or use Databricks Repos.
+# MAGIC %pip install --quiet "git+https://${GITHUB_PAT}@github.com/PhytechGit/almond_bloom_forecast.git@develop"
 
 # COMMAND ----------
 
@@ -77,7 +91,7 @@ print(f"send_to_grower={SEND_TO_GROWER}  extra_emails={EXTRA_EMAILS}  exclude={E
 # ---- almond_bloom model, imported from the git repo (NOT vendored) -----------
 # The scientific model (thermal -> Utah chill -> Anderson GDH -> chill-modulated heat ->
 # past-winter scenarios -> 50%-bloom + overlap) comes from PhytechGit/almond_bloom_forecast,
-# installed by the %pip cell at the top, so this notebook always tracks the released IL model.
+# put on sys.path by §0 (Databricks Repos), so this notebook always tracks the released IL model.
 import re
 from almond_bloom import (forecast_bloom, bloom_overlap, load_model, current_version,
                           hourly_from_daily, utah_units, dynamic_portions, harmonise_station_days)

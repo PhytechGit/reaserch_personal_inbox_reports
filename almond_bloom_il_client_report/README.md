@@ -5,11 +5,21 @@ Databricks notebook that builds **one almond-bloom forecast report per Israeli c
 (publish-customer-report skill, Route A).
 
 ## What it does
-- **§0 Model from git** — `%pip install` the model from
+- **§0 Model from git** — the model repo
   [`PhytechGit/almond_bloom_forecast`](https://github.com/PhytechGit/almond_bloom_forecast)
-  (pinned by `@develop`), so the report always tracks the released IL bloom model
-  (`v20261128`) rather than a vendored copy. Only the chill-accumulation chart curves and the
-  TMP weight are computed in-notebook, from the repo's thermal primitives.
+  is a **private** repo, so §0 installs it at runtime with
+  `%pip install "git+https://${GITHUB_PAT}@github.com/PhytechGit/almond_bloom_forecast.git@develop"`.
+  `GITHUB_PAT` comes from a Databricks secret via a cluster/Job env var
+  (`GITHUB_PAT={{secrets/github/pat}}`), so the notebook runs unattended (interactive and as a Job)
+  with the token redacted from logs and never written in the notebook. The report tracks the released
+  IL bloom model (`v20261128`) rather than a vendored copy — pin `@develop` to a tag/commit for a
+  reproducible Job. Only the chill-accumulation chart curves and the TMP weight are computed
+  in-notebook, from the repo's thermal primitives.
+
+### One-time setup
+1. GitHub PAT with read access to `PhytechGit` → `databricks secrets create-scope github` then
+   `databricks secrets put-secret github pat`.
+2. Cluster / Job cluster → **Advanced → Environment variables** → `GITHUB_PAT={{secrets/github/pat}}`.
 - **Discover IL almond clients** — every area with an Almond project, mapped
   **area → owner user → company**, kept where the company is an IL `salesforce_account_type = Customer`
   and `test_account = false`, grouped by client. `only_companies` / `exclude_companies` widgets
