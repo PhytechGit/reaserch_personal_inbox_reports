@@ -34,7 +34,7 @@ Databricks notebook that builds **one almond-bloom forecast report per Israeli c
 
 ## Recipients
 Per client: the client's **growers** (users with role `client`) attached to those areas
-(`send_to_grower`), excluding Phytech staff, plus any `extra_emails` (added to every client).
+(`send_to_grower`, **prod only**: DEV publishes go only to `extra_emails`), excluding Phytech staff, plus any `extra_emails` (added to every client).
 All recipients are validated as Phytoweb users before publishing.
 
 ## Running it (follow the publish-customer-report skill)
