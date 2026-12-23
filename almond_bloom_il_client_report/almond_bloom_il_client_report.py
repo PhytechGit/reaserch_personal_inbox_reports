@@ -1,4 +1,8 @@
 # Databricks notebook source
+# /// script
+# [tool.databricks.environment]
+# environment_version = "6"
+# ///
 # MAGIC %md
 # MAGIC # Almond bloom forecast → Personal Area report  (IL, per client)
 # MAGIC
@@ -43,11 +47,11 @@
 
 # COMMAND ----------
 
-# MAGIC %pip install --quiet --no-deps "git+https://${GITHUB_PAT}@github.com/PhytechGit/almond_bloom_forecast.git@develop"
+# MAGIC %pip install --quiet --no-deps "git+https://<YOUR_ACTUAL_GITHUB_PAT>@github.com/PhytechGit/almond_bloom_forecast.git@develop"
 
 # COMMAND ----------
 
-# MAGIC dbutils.library.restartPython()
+dbutils.library.restartPython()
 
 # COMMAND ----------
 
