@@ -20,16 +20,30 @@
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## 0 · Install the model from git  (run first; restarts Python)
+# MAGIC ## 0 · Put the model repo on the path  (run first)
+# MAGIC
+# MAGIC `almond_bloom_forecast` is a **private** repo, so `%pip install git+https://…` can't authenticate
+# MAGIC from the cluster and fails with `No matching distribution found for almond_bloom`. Instead, add the
+# MAGIC repo once under **Databricks Repos** (uses the workspace's linked GitHub creds — no token in the
+# MAGIC notebook) and this cell puts it on `sys.path`:
+# MAGIC
+# MAGIC 1. Left sidebar → **Workspace → Repos → (your user) → Add Repo**
+# MAGIC 2. URL `https://github.com/PhytechGit/almond_bloom_forecast`, branch **`develop`** → Create.
+# MAGIC 3. Run this cell. To pick up new commits later: open the repo in Repos → **Pull**.
 
 # COMMAND ----------
 
-# MAGIC %pip install "git+https://github.com/PhytechGit/almond_bloom_forecast.git@develop"
-# MAGIC # Private repo → token: git+https://<token>@github.com/PhytechGit/almond_bloom_forecast.git@<ref> ; or use Databricks Repos.
-
-# COMMAND ----------
-
-# MAGIC dbutils.library.restartPython()
+import sys, os, glob
+_cands = sorted(glob.glob("/Workspace/Repos/**/almond_bloom_forecast", recursive=True))
+assert _cands, ("Add PhytechGit/almond_bloom_forecast under Databricks Repos (branch develop), then re-run "
+                "this cell. See the markdown above.")
+REPO_ROOT = _cands[0]
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+# load_model() reads params via importlib.resources; point it at the repo's registry explicitly so it
+# resolves whether the package is pip-installed or imported from a Repos path.
+os.environ.setdefault("ALMOND_BLOOM_REGISTRY", os.path.join(REPO_ROOT, "almond_bloom", "params"))
+print(f"almond_bloom repo on path: {REPO_ROOT}")
 
 # COMMAND ----------
 
@@ -77,7 +91,7 @@ print(f"send_to_grower={SEND_TO_GROWER}  extra_emails={EXTRA_EMAILS}  exclude={E
 # ---- almond_bloom model, imported from the git repo (NOT vendored) -----------
 # The scientific model (thermal -> Utah chill -> Anderson GDH -> chill-modulated heat ->
 # past-winter scenarios -> 50%-bloom + overlap) comes from PhytechGit/almond_bloom_forecast,
-# installed by the %pip cell at the top, so this notebook always tracks the released IL model.
+# put on sys.path by §0 (Databricks Repos), so this notebook always tracks the released IL model.
 import re
 from almond_bloom import (forecast_bloom, bloom_overlap, load_model, current_version,
                           hourly_from_daily, utah_units, dynamic_portions, harmonise_station_days)

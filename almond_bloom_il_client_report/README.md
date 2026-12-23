@@ -5,11 +5,14 @@ Databricks notebook that builds **one almond-bloom forecast report per Israeli c
 (publish-customer-report skill, Route A).
 
 ## What it does
-- **§0 Model from git** — `%pip install` the model from
+- **§0 Model from git** — the model repo
   [`PhytechGit/almond_bloom_forecast`](https://github.com/PhytechGit/almond_bloom_forecast)
-  (pinned by `@develop`), so the report always tracks the released IL bloom model
-  (`v20261128`) rather than a vendored copy. Only the chill-accumulation chart curves and the
-  TMP weight are computed in-notebook, from the repo's thermal primitives.
+  is a **private** repo, so `%pip install git+https://…` can't authenticate from the cluster.
+  Add it once under **Databricks Repos** (branch `develop`, using the workspace's linked GitHub
+  credentials — no token in the notebook); §0 then puts that path on `sys.path`. The report tracks
+  the released IL bloom model (`v20261128`) rather than a vendored copy; pull the repo in Repos to
+  update. Only the chill-accumulation chart curves and the TMP weight are computed in-notebook, from
+  the repo's thermal primitives.
 - **Discover IL almond clients** — every area with an Almond project, mapped
   **area → owner user → company**, kept where the company is an IL `salesforce_account_type = Customer`
   and `test_account = false`, grouped by client. `only_companies` / `exclude_companies` widgets
