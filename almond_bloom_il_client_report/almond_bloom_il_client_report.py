@@ -68,6 +68,7 @@ dbutils.widgets.text("issue_date", "", "Issue date YYYY-MM-DD (blank = today)")
 dbutils.widgets.text("catalog", "prod", "Data catalog (prod, or phytech_dev_<id>)")
 dbutils.widgets.text("exclude_companies", "", "Company names/ids to skip (comma-separated; e.g. trials)")
 dbutils.widgets.text("only_companies", "", "Limit to these company names/ids (blank = all IL almond clients)")
+dbutils.widgets.dropdown("preview_reports", "1", ["0", "1", "3"], "Reports to preview in §5 (0 = none, fastest)")
 
 import math, datetime as dt
 import numpy as np, pandas as pd
@@ -75,6 +76,7 @@ import numpy as np, pandas as pd
 ENV            = dbutils.widgets.get("env").strip().lower()
 DRY_RUN        = dbutils.widgets.get("dry_run").strip().lower() not in ("false", "0", "no")
 SEND_TO_GROWER = dbutils.widgets.get("send_to_grower").strip().lower() in ("true", "1", "yes")
+PREVIEW_REPORTS = int(dbutils.widgets.get("preview_reports"))
 EXTRA_EMAILS   = [e.strip().lower() for e in dbutils.widgets.get("extra_emails").replace(";", ",").split(",") if e.strip()]
 CATALOG        = dbutils.widgets.get("catalog").strip() or "prod"
 G              = f"{CATALOG}.gold"
@@ -309,16 +311,18 @@ def chill_requirements(aid, mks=("cp", "tmp")):
     variety's predicted 50% bloom (the model has no fitted chill requirement)."""
     past = [s for s in sorted(area_reports[aid]) if s != CURRENT_SEASON]
     CR = {mk: {} for mk in mks}
+    seasons = []                                           # (thermal series, {cultivar: 50%-bloom doy}), read once per season
+    for s in past:
+        th = _season_th(aid, s)
+        if th is None: continue
+        fc = area_reports[aid][s]["fc"].drop_duplicates("cultivar")
+        seasons.append((th, {cv: (_d(b) - dt.date(s, 1, 1)).days + 1 for cv, b in zip(fc.cultivar, fc.bloom_50_likely)}))
     for cv in CULTIVARS:
         for mk in mks:
             vals = []
-            for s in past:
-                th = _season_th(aid, s)
-                if th is None: continue
-                row = area_reports[aid][s]["fc"]; row = row[row.cultivar == cv]
-                if not len(row): continue
-                bdoy = (pd.Timestamp(row.bloom_50_likely.iloc[0]) - pd.Timestamp(s, 1, 1)).days + 1
-                i = min(int(np.searchsorted(th["doy"], bdoy)), len(th[mk]) - 1)
+            for th, bloom_doy in seasons:
+                if cv not in bloom_doy: continue
+                i = min(int(np.searchsorted(th["doy"], bloom_doy[cv])), len(th[mk]) - 1)
                 vals.append(float(th[mk][i]))
             CR[mk][cv] = float(np.mean(vals)) if vals else None
     return CR
@@ -859,6 +863,8 @@ def build_client_report(company_name, aids):
            f'<div class="aframes">{frames}</div>{resize}</body></html>')
     return subject, doc
 
+import time
+_t0 = time.time()
 CLIENT_REPORTS = []     # [{company_id, company_name, area_ids, subject, html}]
 for c in CLIENTS:
     aids = [a for a in c["area_ids"] if area_reports.get(a)]
@@ -867,9 +873,13 @@ for c in CLIENTS:
     subj, doc = build_client_report(c["company_name"], aids)
     CLIENT_REPORTS.append({"company_id": c["company_id"], "company_name": c["company_name"],
                            "area_ids": aids, "subject": subj, "html": doc})
-print(f"{len(CLIENT_REPORTS)} client report(s) built")
-for r in CLIENT_REPORTS[:3]:
+print(f"{len(CLIENT_REPORTS)} client report(s) built in {time.time() - _t0:.1f} s")
+for r in CLIENT_REPORTS:
     print(f"  • {r['company_name']}: {len(r['area_ids'])} area(s), {len(r['html'])/1024:.0f} KB")
+# Previews are heavy to draw (about 0.4 MB per area, sent to the browser), so the preview_reports widget limits them.
+# The smallest reports are shown; to preview a specific client, set only_companies.
+for r in sorted(CLIENT_REPORTS, key=lambda r: len(r["html"]))[:PREVIEW_REPORTS]:
+    print(f"preview: {r['company_name']}")
     displayHTML(r["html"])
 
 # COMMAND ----------
