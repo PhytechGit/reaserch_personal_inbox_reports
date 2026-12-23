@@ -13,7 +13,7 @@
 # MAGIC - **Model:** imported from the git repo `PhytechGit/almond_bloom_forecast` (§0 `%pip`), so it tracks the
 # MAGIC   released IL model — not a vendored copy.
 # MAGIC - **Scope:** areas with an Almond project, owned by an IL company whose `salesforce_account_type = Customer`
-# MAGIC   and `test_account = false`. Grouped by client (area owner → company). Pick them in the `clients` widget
+# MAGIC   and `test_account = false`. Grouped by client (company on the area's latest almond projects). Pick them in the `clients` widget
 # MAGIC   (`All` = every client in `CLIENT_IDS`, §1). `exclude_companies` drops companies, by default the trial/research accounts.
 # MAGIC   Areas with no almond data in the last `ACTIVE_DAYS` (365) days are skipped and listed in §3.
 # MAGIC - **Recipients (per client):** the client's **growers** (users with role `client`) attached to those areas
@@ -92,9 +92,9 @@ ACTIVE_DAYS       = 365      # skip areas whose latest almond data is older than
 # The clients a report can go to: IL customers with almond data in the last year, without trials, research centers and
 # vendors (reviewed 23 Dec 2026). Add a company id here to offer a new client. Names are looked up, because this
 # repo is public and they shouldn't be stored in it.
-CLIENT_IDS = [149, 152, 169, 208, 225, 244, 361, 397, 558, 673, 675, 794, 863, 864, 928, 1118, 1120, 1176, 1570, 1988,
-              2179, 2354, 2580, 3122, 4160, 5472, 7665, 7961, 7963, 7969, 8194, 8652, 8953, 9907, 13065, 13906, 13918,
-              14258, 15177, 15246, 22744, 36042, 44127, 52806, 69108]
+CLIENT_IDS = [149, 152, 169, 225, 244, 361, 397, 549, 558, 673, 675, 794, 863, 864, 928, 958, 1118, 1120, 1176, 1570,
+              1948, 1988, 2179, 2354, 2580, 3122, 4160, 5472, 7665, 7961, 7963, 7969, 8194, 8652, 8953, 9907, 13065,
+              13906, 13918, 14258, 15177, 15246, 22744, 36042, 44127, 52806, 69108]
 _names = {r.company_id: r.company_name for r in spark.sql(
     f"SELECT company_id, company_name FROM {G}.gold_dim_unified_companies "
     f"WHERE company_id IN ({','.join(map(str, CLIENT_IDS))})").collect()}
@@ -190,24 +190,18 @@ def get_almond_areas(issue=ISSUE, active_days=ACTIVE_DAYS, exclude=EXCLUDE_COMPA
     """(areas, skipped): one row per almond area of an IL customer: company_id, company_name, area_id, area_name, last_almond.
     `skipped` holds the areas with no almond data in the `active_days` days before `issue`."""
     areas = query_pandas(f"""
-WITH almond_areas AS (
-  SELECT a.id AS area_id, a.name AS area_name, a.user_id AS owner_user_id, la.last_almond
-  FROM {SILVER}.silver_phytechdb_view_phytoweb_areas a
-  JOIN (SELECT pc.area_id, MAX(CAST(pc.date AS DATE)) AS last_almond
-        FROM {G}.gold_fact_phytechdb_project_calculations pc
-        JOIN {G}.gold_dim_phytechdb_varieties v ON v.variety_id=pc.variety_id
-        WHERE v.crop_name='Almond' GROUP BY pc.area_id) la ON la.area_id=a.id),
-area_company AS (
-  SELECT aa.area_id, aa.area_name, MAX(aa.last_almond) AS last_almond, MIN(c.company_id) AS company_id
-  FROM almond_areas aa
-  JOIN {G}.gold_factless_users_companies uc ON uc.user_id=aa.owner_user_id
-  JOIN {G}.gold_dim_unified_companies c ON c.company_id=uc.company_id
-  JOIN {G}.gold_factless_companies_countries cc ON cc.company_id=c.company_id AND cc.country_code='IL'
-  WHERE c.test_account=false AND c.salesforce_account_type='Customer'
-  GROUP BY aa.area_id, aa.area_name)
-SELECT ac.company_id, c.company_name, ac.area_id, ac.area_name, ac.last_almond
-FROM area_company ac JOIN {G}.gold_dim_unified_companies c ON c.company_id=ac.company_id
-ORDER BY c.company_name, ac.area_id
+WITH almond_areas AS (                        -- company as recorded on the area's latest almond projects
+  SELECT pc.area_id, MAX(CAST(pc.date AS DATE)) AS last_almond, MAX_BY(pc.company_id, pc.date) AS company_id
+  FROM {G}.gold_fact_phytechdb_project_calculations pc
+  JOIN {G}.gold_dim_phytechdb_varieties v ON v.variety_id=pc.variety_id
+  WHERE v.crop_name='Almond' GROUP BY pc.area_id)
+SELECT aa.company_id, c.company_name, aa.area_id, a.name AS area_name, aa.last_almond
+FROM almond_areas aa
+JOIN {SILVER}.silver_phytechdb_view_phytoweb_areas a ON a.id=aa.area_id
+JOIN {G}.gold_dim_unified_companies c ON c.company_id=aa.company_id
+WHERE c.test_account=false AND c.salesforce_account_type='Customer'
+  AND EXISTS (SELECT 1 FROM {G}.gold_factless_companies_countries cc WHERE cc.company_id=aa.company_id AND cc.country_code='IL')
+ORDER BY c.company_name, aa.area_id
 """)
     keep = [not _match(r.company_id, r.company_name, exclude) for r in areas.itertuples()]
     areas = areas[pd.Series(keep, index=areas.index, dtype=bool)]
