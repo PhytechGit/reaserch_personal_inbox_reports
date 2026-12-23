@@ -36,10 +36,14 @@
 # MAGIC
 # MAGIC The `${GITHUB_PAT}` below is expanded by `%pip` from that env var — the literal token is never in
 # MAGIC the notebook. Pin `@develop` to a tag/commit for a reproducible Job.
+# MAGIC
+# MAGIC `--no-deps`: the model needs only `numpy` and `pandas`, which every Databricks runtime already has.
+# MAGIC Skipping dependency resolution avoids a conflict with the cluster's injected
+# MAGIC `immutable-package-constraints.txt` (the `PipError: … almond_bloom … non-zero exit status 1`).
 
 # COMMAND ----------
 
-# MAGIC %pip install --quiet "git+https://${GITHUB_PAT}@github.com/PhytechGit/almond_bloom_forecast.git@develop"
+# MAGIC %pip install --quiet --no-deps "git+https://${GITHUB_PAT}@github.com/PhytechGit/almond_bloom_forecast.git@develop"
 
 # COMMAND ----------
 
