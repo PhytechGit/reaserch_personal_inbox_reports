@@ -153,10 +153,17 @@ def season_thermal(daily, season, max_fill_days=3):
 
 # COMMAND ----------
 
+def query_pandas(sql):
+    """Spark → plain pandas. Spark Connect (serverless) stores the query's metrics in df.attrs, and pandas deep-copies
+    attrs on almost every operation, which slows the thousands of small operations in §4."""
+    pdf = spark.sql(sql).toPandas()
+    pdf.attrs = {}
+    return pdf
+
 # --- discover IL almond CLIENTS (customers only) and their almond areas -------
 excl_names=[x for x in EXCLUDE_COMPANIES if not x.isdigit()]; excl_ids=[x for x in EXCLUDE_COMPANIES if x.isdigit()]
 only_names=[x for x in ONLY_COMPANIES if not x.isdigit()];    only_ids=[x for x in ONLY_COMPANIES if x.isdigit()]
-hier = spark.sql(f"""
+hier = query_pandas(f"""
 WITH almond_areas AS (
   SELECT a.id AS area_id, a.name AS area_name, a.user_id AS owner_user_id
   FROM {SILVER}.silver_phytechdb_view_phytoweb_areas a
@@ -174,7 +181,7 @@ area_company AS (
 SELECT ac.company_id, c.company_name, ac.area_id, ac.area_name
 FROM area_company ac JOIN {G}.gold_dim_unified_companies c ON c.company_id=ac.company_id
 ORDER BY c.company_name, ac.area_id
-""").toPandas()
+""")
 
 def _match(cid, cname, ids, names):
     return (str(cid) in ids) or any(n and n in (cname or "") for n in names)
@@ -194,7 +201,7 @@ print(f"{len(CLIENTS)} IL almond client(s), {len(ALL_AREA_IDS)} almond area(s)")
 
 ids_sql = ",".join(str(a) for a in ALL_AREA_IDS)
 end_date = (ISSUE + dt.timedelta(days=16)).isoformat()
-temps = spark.sql(f"""
+temps = query_pandas(f"""
     SELECT area_id, date, temp_min AS tn, temp_max AS tx,
            temp_min_source AS src, temp_max_source AS src_tx, is_forecast
     FROM {G}.gold_fact_phytechdb_climate_daily_areas
@@ -203,21 +210,21 @@ temps = spark.sql(f"""
       AND (temp_min IS NULL OR temp_min BETWEEN -10 AND 30)
       AND (temp_max IS NULL OR temp_max BETWEEN -5 AND 45)
       AND (temp_min IS NULL OR temp_max IS NULL OR temp_max >= temp_min)
-""").toPandas()
+""")
 temps["date"] = pd.to_datetime(temps["date"])
 print(f"weather rows: {len(temps):,}")
 
-areas_pdf = spark.sql(f"SELECT area_id, area_name FROM {G}.gold_dim_phytechdb_areas WHERE area_id IN ({ids_sql})").toPandas()
+areas_pdf = query_pandas(f"SELECT area_id, area_name FROM {G}.gold_dim_phytechdb_areas WHERE area_id IN ({ids_sql})")
 AREA_NAME = dict(zip(areas_pdf.area_id, areas_pdf.area_name))
 
 # grower recipients per area: role 'client' users attached to the area, excluding Phytech staff
-rcp = spark.sql(f"""
+rcp = query_pandas(f"""
   SELECT ua.area_id, lower(u.user_email) AS email
   FROM {G}.gold_factless_users_areas ua
   JOIN {G}.gold_dim_phytechdb_users u ON u.user_id=ua.user_id
   WHERE ua.area_id IN ({ids_sql}) AND u.user_role='client'
     AND u.user_email IS NOT NULL AND lower(u.user_email) NOT LIKE '%@phytech.com'
-""").toPandas()
+""")
 AREA_GROWERS = {aid: sorted(set(rcp[rcp.area_id == aid].email)) for aid in set(rcp.area_id)}
 
 # COMMAND ----------
@@ -229,7 +236,7 @@ AREA_GROWERS = {aid: sorted(set(rcp[rcp.area_id == aid].email)) for aid in set(r
 
 # One forecast per area per season (all cultivars), using the git model (IL).
 # area_reports[aid][season] = {area_id, area_name, fc, ov, region}. Seasons are per-area (each area's own weather span).
-# Runs in one process: a Databricks run with joblib worker processes had not finished after 40 minutes.
+# Runs in one process; prints progress so a slow run shows early.
 import time
 
 def forecast_area(aid, at):
