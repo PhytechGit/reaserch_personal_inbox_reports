@@ -69,6 +69,7 @@ dbutils.widgets.text("catalog", "prod", "Data catalog (prod, or phytech_dev_<id>
 dbutils.widgets.text("exclude_companies", "", "Company names/ids to skip (comma-separated; e.g. trials)")
 dbutils.widgets.text("only_companies", "", "Limit to these company names/ids (blank = all IL almond clients)")
 dbutils.widgets.dropdown("preview_reports", "1", ["0", "1", "3"], "Reports to preview in §5 (0 = none, fastest)")
+dbutils.widgets.dropdown("n_workers", "4", ["1", "2", "4", "8"], "Parallel processes in §4 (1 = off)")
 
 import math, datetime as dt
 import numpy as np, pandas as pd
@@ -77,6 +78,7 @@ ENV            = dbutils.widgets.get("env").strip().lower()
 DRY_RUN        = dbutils.widgets.get("dry_run").strip().lower() not in ("false", "0", "no")
 SEND_TO_GROWER = dbutils.widgets.get("send_to_grower").strip().lower() in ("true", "1", "yes")
 PREVIEW_REPORTS = int(dbutils.widgets.get("preview_reports"))
+N_WORKERS      = int(dbutils.widgets.get("n_workers"))
 EXTRA_EMAILS   = [e.strip().lower() for e in dbutils.widgets.get("extra_emails").replace(";", ",").split(",") if e.strip()]
 CATALOG        = dbutils.widgets.get("catalog").strip() or "prod"
 G              = f"{CATALOG}.gold"
@@ -229,34 +231,61 @@ AREA_GROWERS = {aid: sorted(set(rcp[rcp.area_id == aid].email)) for aid in set(r
 
 # One forecast per area per season (all cultivars), using the git model (IL).
 # area_reports[aid][season] = {area_id, area_name, fc, ov, region}. Seasons are per-area (each area's own weather span).
-area_reports = {aid: {} for aid in ALL_AREA_IDS}
-AREA_REGION  = {aid: "IL" for aid in ALL_AREA_IDS}
-errors = []
-for aid in ALL_AREA_IDS:
-    at  = temps[temps.area_id == aid]
-    obs = at[~at["is_forecast"].fillna(False).astype(bool)]
-    seasons = sorted((s for s in (set(available_seasons(obs[["date"]])) | {CURRENT_SEASON})
+# Areas are independent, so they run in parallel processes (n_workers widget; 1 = no multiprocessing).
+import time
+
+def forecast_area(aid, at):
+    """Everything for one area, from its own weather rows `at`: ({season: report}, errors, prepared weather, {season: chill series})."""
+    reports, errs = {}, []
+    is_fc = at["is_forecast"].fillna(False).astype(bool)
+    if is_fc.all():                                        # also true for an area with no weather rows
+        return {}, [{"season": None, "area_id": aid, "error": "no observed weather"}], None, {}
+    seasons = sorted((s for s in (set(available_seasons(at.loc[~is_fc, ["date"]])) | {CURRENT_SEASON})
                       if CURRENT_SEASON - 7 <= s <= CURRENT_SEASON), reverse=True)
     for season in seasons:
         try:
-            fc, ov = forecast_bloom(aid, season, ISSUE, temps=temps, cultivars=CULTIVARS,
+            fc, ov = forecast_bloom(aid, season, ISSUE, temps=at, cultivars=CULTIVARS,
                                     model=MODEL, with_overlap=True)
-            area_reports[aid][season] = {"area_id": aid, "area_name": AREA_NAME.get(aid, f"area {aid}"),
-                                         "fc": fc, "ov": ov, "region": "IL"}
+            reports[season] = {"area_id": aid, "area_name": AREA_NAME.get(aid, f"area {aid}"),
+                               "fc": fc, "ov": ov, "region": "IL"}
         except Exception as e:
-            errors.append({"season": season, "area_id": aid, "error": str(e)})
-AREAS_WITH_DATA = [aid for aid in ALL_AREA_IDS if area_reports[aid]]
-print(f"{len(AREAS_WITH_DATA)}/{len(ALL_AREA_IDS)} areas produced a forecast; {len(errors)} season-level errors")
-assert AREAS_WITH_DATA, "No area produced a forecast. First errors: " + str(errors[:5])
-
-# prepared weather per area (gap-fill + Davis→grid harmonise), reused by the chill-accumulation chart
-AREA_PREP = {}
-for aid in AREAS_WITH_DATA:
-    t = temps[temps.area_id == aid].copy(); t["date"] = pd.to_datetime(t["date"])
+            errs.append({"season": season, "area_id": aid, "error": str(e)})
+    if not reports:
+        return reports, errs, None, {}
+    # prepared weather (gap-fill + Davis→grid harmonise) and chill accumulation, reused by the §5 chart
+    t = at.copy()
     if t["tn"].isna().any() or t["tx"].isna().any():
-        fcst = t["is_forecast"].fillna(False).astype(bool)
-        t = fill_missing_temps(t, reference=t[~fcst & (t["date"] <= pd.Timestamp(ISSUE))])
-    AREA_PREP[aid] = harmonise_station_days(t, "src", tmax_source_col="src_tx")
+        t = fill_missing_temps(t, reference=t[~is_fc & (t["date"] <= pd.Timestamp(ISSUE))])
+    prep = harmonise_station_days(t, "src", tmax_source_col="src_tx")
+    chill = {}
+    for season in reports:
+        try: chill[season] = season_thermal(prep, season)
+        except Exception: chill[season] = None
+    return reports, errs, prep, chill
+
+_t0 = time.time()
+_by_area = dict(tuple(temps.groupby("area_id")))
+_jobs = [(aid, _by_area.get(aid, temps.iloc[:0])) for aid in ALL_AREA_IDS]
+_res = None
+if N_WORKERS > 1 and len(_jobs) > 1:
+    try:                                                   # fresh worker processes (joblib/loky), not forks of the notebook
+        from joblib import Parallel, delayed
+        _res = Parallel(n_jobs=N_WORKERS, backend="loky", timeout=600)(delayed(forecast_area)(*j) for j in _jobs)
+    except Exception as e:
+        print(f"⚠ multiprocessing failed ({type(e).__name__}: {str(e)[:200]}); running in one process instead")
+_mode = f"{N_WORKERS} processes" if _res is not None else "one process"
+if _res is None:
+    _res = [forecast_area(*j) for j in _jobs]
+
+area_reports = {aid: r[0] for (aid, _), r in zip(_jobs, _res)}
+AREA_REGION  = {aid: "IL" for aid in ALL_AREA_IDS}
+errors       = [e for r in _res for e in r[1]]
+AREA_PREP    = {aid: r[2] for (aid, _), r in zip(_jobs, _res) if r[0]}
+AREA_CHILL   = {(aid, season): th for (aid, _), r in zip(_jobs, _res) for season, th in r[3].items()}
+AREAS_WITH_DATA = [aid for aid in ALL_AREA_IDS if area_reports[aid]]
+print(f"{len(AREAS_WITH_DATA)}/{len(ALL_AREA_IDS)} areas produced a forecast; {len(errors)} season-level errors "
+      f"({time.time() - _t0:.1f} s, {_mode})")
+assert AREAS_WITH_DATA, "No area produced a forecast. First errors: " + str(errors[:5])
 
 # COMMAND ----------
 
@@ -298,7 +327,7 @@ MODEL_INFO = {  # two-line explanation shown in each chart's ⓘ tooltip
     "utah": ("Utah model — chill units weighted by temperature band.",
              "Cold hours add up to 1 each; warm hours subtract, so a mild spell erases chill. The bloom model's own chill scale."),
 }
-_TH = {}
+_TH = dict(AREA_CHILL)                                     # computed per area in §4
 def _season_th(aid, s):
     k = (aid, s)
     if k not in _TH:
@@ -863,7 +892,6 @@ def build_client_report(company_name, aids):
            f'<div class="aframes">{frames}</div>{resize}</body></html>')
     return subject, doc
 
-import time
 _t0 = time.time()
 CLIENT_REPORTS = []     # [{company_id, company_name, area_ids, subject, html}]
 for c in CLIENTS:
