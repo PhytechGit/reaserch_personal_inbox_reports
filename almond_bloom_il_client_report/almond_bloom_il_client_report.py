@@ -15,6 +15,7 @@
 # MAGIC - **Scope:** areas with an Almond project, owned by an IL company whose `salesforce_account_type = Customer`
 # MAGIC   and `test_account = false`. Grouped by client (area owner → company). Use `only_companies` / `exclude_companies`
 # MAGIC   to narrow (e.g. drop research/trial accounts).
+# MAGIC   Areas with no almond data in the last `ACTIVE_DAYS` (365) days are skipped and listed in §3.
 # MAGIC - **Recipients (per client):** the client's **growers** (users with role `client`) attached to those areas
 # MAGIC   (tick `send_to_grower`), plus any `extra_emails` (added to every client). All must be Phytoweb users (checked in §7).
 # MAGIC
@@ -87,6 +88,7 @@ ISSUE          = dt.date.fromisoformat(ISSUE_STR) if ISSUE_STR else TODAY
 def _current_season(d): return d.year + 1 if (d.month, d.day) >= (11, 1) else d.year
 CURRENT_SEASON = _current_season(ISSUE)
 EXCLUDE_COMPANIES = [x.strip() for x in dbutils.widgets.get("exclude_companies").replace(";", ",").split(",") if x.strip()]
+ACTIVE_DAYS       = 365      # skip areas whose latest almond data is older than this many days before the issue date
 ONLY_COMPANIES    = [x.strip() for x in dbutils.widgets.get("only_companies").replace(";", ",").split(",") if x.strip()]
 print(f"env={ENV}  dry_run={DRY_RUN}  issue={ISSUE}  current_season={CURRENT_SEASON}  catalog={CATALOG}")
 print(f"send_to_grower={SEND_TO_GROWER}  extra_emails={EXTRA_EMAILS}  exclude={EXCLUDE_COMPANIES}  only={ONLY_COMPANIES}")
@@ -161,35 +163,44 @@ def query_pandas(sql):
     return pdf
 
 # --- discover IL almond CLIENTS (customers only) and their almond areas -------
-excl_names=[x for x in EXCLUDE_COMPANIES if not x.isdigit()]; excl_ids=[x for x in EXCLUDE_COMPANIES if x.isdigit()]
-only_names=[x for x in ONLY_COMPANIES if not x.isdigit()];    only_ids=[x for x in ONLY_COMPANIES if x.isdigit()]
-hier = query_pandas(f"""
+def _match(cid, cname, wanted):
+    """Is this company in the list? Numbers match company ids, anything else matches part of the name."""
+    return any(str(cid) == w if w.isdigit() else w in (cname or "") for w in wanted)
+
+def get_almond_areas(issue=ISSUE, active_days=ACTIVE_DAYS, only=ONLY_COMPANIES, exclude=EXCLUDE_COMPANIES):
+    """(areas, skipped): one row per almond area of an IL customer: company_id, company_name, area_id, area_name, last_almond.
+    `skipped` holds the areas with no almond data in the `active_days` days before `issue`."""
+    areas = query_pandas(f"""
 WITH almond_areas AS (
-  SELECT a.id AS area_id, a.name AS area_name, a.user_id AS owner_user_id
+  SELECT a.id AS area_id, a.name AS area_name, a.user_id AS owner_user_id, la.last_almond
   FROM {SILVER}.silver_phytechdb_view_phytoweb_areas a
-  WHERE EXISTS (SELECT 1 FROM {G}.gold_fact_phytechdb_project_calculations pc
-                JOIN {G}.gold_dim_phytechdb_varieties v ON v.variety_id=pc.variety_id
-                WHERE pc.area_id=a.id AND v.crop_name='Almond')),
+  JOIN (SELECT pc.area_id, MAX(CAST(pc.date AS DATE)) AS last_almond
+        FROM {G}.gold_fact_phytechdb_project_calculations pc
+        JOIN {G}.gold_dim_phytechdb_varieties v ON v.variety_id=pc.variety_id
+        WHERE v.crop_name='Almond' GROUP BY pc.area_id) la ON la.area_id=a.id),
 area_company AS (
-  SELECT aa.area_id, aa.area_name, MIN(c.company_id) AS company_id
+  SELECT aa.area_id, aa.area_name, MAX(aa.last_almond) AS last_almond, MIN(c.company_id) AS company_id
   FROM almond_areas aa
   JOIN {G}.gold_factless_users_companies uc ON uc.user_id=aa.owner_user_id
   JOIN {G}.gold_dim_unified_companies c ON c.company_id=uc.company_id
   JOIN {G}.gold_factless_companies_countries cc ON cc.company_id=c.company_id AND cc.country_code='IL'
   WHERE c.test_account=false AND c.salesforce_account_type='Customer'
   GROUP BY aa.area_id, aa.area_name)
-SELECT ac.company_id, c.company_name, ac.area_id, ac.area_name
+SELECT ac.company_id, c.company_name, ac.area_id, ac.area_name, ac.last_almond
 FROM area_company ac JOIN {G}.gold_dim_unified_companies c ON c.company_id=ac.company_id
 ORDER BY c.company_name, ac.area_id
 """)
+    keep = [(not only or _match(r.company_id, r.company_name, only)) and not _match(r.company_id, r.company_name, exclude)
+            for r in areas.itertuples()]
+    areas = areas[pd.Series(keep, index=areas.index, dtype=bool)]
+    inactive = pd.to_datetime(areas.last_almond) < pd.Timestamp(issue) - pd.Timedelta(days=active_days)
+    return areas[~inactive].reset_index(drop=True), areas[inactive].reset_index(drop=True)
 
-def _match(cid, cname, ids, names):
-    return (str(cid) in ids) or any(n and n in (cname or "") for n in names)
-if only_ids or only_names:
-    hier = hier[[_match(r.company_id, r.company_name, only_ids, only_names) for r in hier.itertuples()]]
-if excl_ids or excl_names:
-    hier = hier[[not _match(r.company_id, r.company_name, excl_ids, excl_names) for r in hier.itertuples()]]
-hier = hier.reset_index(drop=True)
+hier, skipped = get_almond_areas()
+if len(skipped):
+    print(f"skipped {len(skipped)} area(s) with no almond data in the {ACTIVE_DAYS} days before {ISSUE}:")
+    for r in skipped.itertuples():
+        print(f"  – {r.company_name} · {r.area_name} ({r.area_id}), last {r.last_almond}")
 
 CLIENTS = [{"company_id": int(cid), "company_name": g.company_name.iloc[0],
             "area_ids": sorted(int(a) for a in g.area_id.unique())}
