@@ -25,8 +25,7 @@ Databricks notebook that builds **one almond-bloom forecast report per Israeli c
 - **Discover IL almond clients** — every area with an Almond project, mapped
   **area → owner user → company**, kept where the company is an IL `salesforce_account_type = Customer`
   and `test_account = false`, grouped by client. `only_companies` / `exclude_companies` widgets
-  narrow the run (e.g. drop research/trial accounts). Areas with no almond data in the 365 days
-  before the issue date are skipped (`ACTIVE_DAYS` in §1) and listed in §3.
+  narrow the run (e.g. drop research/trial accounts).
 - **Forecast** every almond area × season with the git IL model (50% bloom, 10–80% window, overlap).
 - **One report per client** — the client's almond areas become **tabs** in a single report; each
   area keeps its full interactive report (bloom timeline, chill-accumulation chart, variety chips,
