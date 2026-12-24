@@ -389,8 +389,8 @@ def chill_requirements(aid, mks=("cp", "tmp")):
     return CR
 
 # ---- chill accumulation chart: all seasons overlaid; the selected season bold, the rest shaded ----
-CHILL_WINDOW = (-61, 60)                                                 # 1 Nov → 1 Mar
-CHILL_MONTHS = [("1 Nov", -61), ("1 Dec", -31), ("1 Jan", 1), ("1 Feb", 32), ("1 Mar", 60)]
+CHILL_WINDOW = (-60, 60)                                                 # 1 Nov → 1 Mar
+CHILL_MONTHS = [("1 Nov", -60), ("1 Dec", -30), ("1 Jan", 1), ("1 Feb", 32), ("1 Mar", 60)]
 CHILL_SHADES = ["#f4eefa", "#efe6f7", "#e9ddf3", "#e2d2ef", "#dac6ea"]   # oldest → most recent (very pale purple ramp)
 def _smooth(px):
     """Catmull-Rom → cubic-bézier path through pixel points (smooth, like the soft shapes below)."""
@@ -719,9 +719,10 @@ function pt(e){return e.target&&e.target.matches&&e.target.matches('circle.pt[da
 function sea(e){return e.target&&e.target.matches&&e.target.matches('path.seahit[data-s]')?e.target:null;}
 function seaText(p,e){var svg=p.ownerSVGElement,r=svg.getBoundingClientRect(),vbw=(svg.viewBox&&svg.viewBox.baseVal.width)||820;
  var ux=(e.clientX-r.left)/r.width*vbw,PL=+svg.dataset.pl,PR=+svg.dataset.pr,DN=+svg.dataset.dmin,DX=+svg.dataset.dmax;
- var doy=DN+(ux-PL)/(PR-PL)*(DX-DN),a=p.dataset.pts.split(';'),best='',bd=1e9;
- for(var i=0;i<a.length;i++){var q=a[i].split(','),g=Math.abs(+q[0]-doy);if(g<bd){bd=g;best=q[1];}}
- return 'Season '+p.dataset.s+' · '+best+' '+(svg.dataset.unit||'');}
+ var doy=DN+(ux-PL)/(PR-PL)*(DX-DN),a=p.dataset.pts.split(';'),best='',day=1,bd=1e9;
+ for(var i=0;i<a.length;i++){var q=a[i].split(','),g=Math.abs(+q[0]-doy);if(g<bd){bd=g;best=q[1];day=+q[0];}}
+ var d=new Date(Date.UTC(+p.dataset.s,0,day)),M='Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec'.split(' ');   // day 1 = 1 Jan of the season year
+ return d.getUTCDate()+' '+M[d.getUTCMonth()]+' '+d.getUTCFullYear()+' · '+best+' '+(svg.dataset.unit||'')+' · season '+p.dataset.s;}
 function upd(e){var c=pt(e);if(c){tip.textContent=c.getAttribute('data-tip');tip.style.display='block';move(e);return;}
  var s=sea(e);if(s){tip.textContent=seaText(s,e);tip.style.display='block';move(e);return;}
  tip.style.display='none';}
