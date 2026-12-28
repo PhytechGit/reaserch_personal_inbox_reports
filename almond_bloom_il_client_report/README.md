@@ -36,6 +36,8 @@ Databricks notebook that builds **one almond-bloom forecast report per Israeli c
 - **Title per report**, e.g. "18 chill units short, 41 days to almond bloom on your orchard", counted from the issue date to 50% bloom of
   the first variety. Chill is what that variety still lacks, in chill portions (mean of past seasons at bloom, minus this
   season so far). With several areas, the title and the opening tab follow the area that blooms first.
+- **Notification email**: its subject is the title. Its text and image are the report's own too: the blossom photo with the
+  days to bloom and the chill so far (`email_text` and `email_image` in §5).
 - **Publish** to each client's Personal Area, **dry-run → DEV → prod**.
 
 ## Recipients
