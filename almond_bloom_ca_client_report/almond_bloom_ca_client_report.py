@@ -37,11 +37,15 @@
 
 # COMMAND ----------
 
-github_token = dbutils.secrets.get(scope="github", key="pat")
+try:
+    github_token = dbutils.secrets.get(scope="github", key="pat")
+except Exception as e:
+    github_token = None
+    print(f"Secret not found: {e}")
 
 # COMMAND ----------
 
-# MAGIC %pip install --quiet --no-deps git+https://x-access-token:$github_token@github.com/PhytechGit/almond_bloom_forecast.git@develop
+# MAGIC %pip install --quiet --no-deps git+https://github.com/PhytechGit/almond_bloom_forecast.git@develop
 
 # COMMAND ----------
 
