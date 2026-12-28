@@ -388,7 +388,7 @@ def chill_requirements(aid, mks=("cp", "tmp")):
             CR[mk][cv] = float(np.mean(vals)) if vals else None
     return CR
 
-# ---- report title: "Y chill units short, X days to almond bloom on your orchard" (also the headline of the Phytoweb email) ----
+# ---- report title: "Chill at Y% of target, X days to almond bloom on your orchard" (also the headline of the Phytoweb email) ----
 def bloom_headline(aid, CR):
     """What the title counts down to: the first variety to reach 50% bloom this season, and the chill portions that same
     variety still has to gain after the issue date (its requirement proxy minus the chill gained so far).
@@ -396,13 +396,14 @@ def bloom_headline(aid, CR):
     if CURRENT_SEASON not in area_reports[aid]: return None
     first = min(area_reports[aid][CURRENT_SEASON]["fc"].itertuples(), key=lambda r: (_d(r.bloom_50_likely), r.cultivar))
     h = {"cultivar": first.cultivar, "bloom": _d(first.bloom_50_likely), "days": (_d(first.bloom_50_likely) - ISSUE).days,
-         "need": CR.get("cp", {}).get(first.cultivar), "have": None, "gain": None}
+         "need": CR.get("cp", {}).get(first.cultivar), "have": None, "gain": None, "pct": None}
     th, issue_doy = _season_th(aid, CURRENT_SEASON), (ISSUE - dt.date(CURRENT_SEASON, 1, 1)).days + 1
     if th is not None and h["need"] is not None:
         i = int(np.searchsorted(th["doy"], issue_doy, side="right")) - 1      # last day up to the issue date
         if i >= 0 and issue_doy - th["doy"][i] <= 3:                          # older chill would overstate what is missing
             h["have"] = float(th["cp"][i])
             h["gain"] = max(0, math.ceil(h["need"] - h["have"]))
+            h["pct"]  = math.floor(100 * h["have"] / h["need"]) if h["gain"] else 100       # rounded down: never 100% while short
     return h
 
 def headline_text(h):
@@ -411,7 +412,7 @@ def headline_text(h):
     days = f"{h['days']} day{'' if h['days'] == 1 else 's'} to almond bloom on your orchard"
     if h["gain"] is None: return days
     if h["gain"] == 0: return f"Chill requirement reached, {days}"
-    return f"{h['gain']} chill unit{'' if h['gain'] == 1 else 's'} short, {days}"
+    return f"Chill at {h['pct']}% of target, {days}"
 
 def headline_note(h):
     """One line under the area report's title: which variety and numbers the title uses."""
@@ -994,10 +995,10 @@ def email_image(h):
             text(x, top - 58, "day" if h["days"] == 1 else "days", 50)
             text(x, top, "to almond bloom", 50)
             if h["gain"] is not None:                                     # chill bar: gained so far, out of what bloom needs
-                L, R, share = 44, W - 44, max(0.0, min(1.0, h["have"] / h["need"])) if h["need"] > 0 else 1.0
-                short = f"{h['gain']} chill unit{'' if h['gain'] == 1 else 's'} short" if h["gain"] else "Chill requirement reached"
+                L, R, share = 44, W - 44, h["pct"] / 100
+                label = f"{h['pct']}% of target" if h["gain"] else "Chill requirement reached"
                 text(L, 500, "Winter chill", 32, bold=0)
-                text(R, 500, short, 32, "#ffd0dc" if h["gain"] else "#b9f0c0", "rs")
+                text(R, 500, label, 32, "#ffd0dc" if h["gain"] else "#b9f0c0", "rs")
                 d.rounded_rectangle((L, 522, R, 550), 14, fill="#5a615a")
                 if share > 0: d.rounded_rectangle((L, 522, L + max(28, share * (R - L)), 550), 14, fill="#f48fb1")
         out = io.BytesIO(); img.save(out, "JPEG", quality=86)
