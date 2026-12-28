@@ -10,11 +10,10 @@
 # MAGIC as tabs, and publishes each to the client's Phytoweb **Personal Area** (publish-customer-report skill, Route A).
 # MAGIC Same structure as the Israeli report (`almond_bloom_il_client_report`).
 # MAGIC
-# MAGIC - **Model:** the current California model in `PhytechGit/almond_bloom_forecast` (installed in §0). It gives one
-# MAGIC   50%-bloom date per area; each variety is that date plus a fixed offset from UC variety trials
-# MAGIC   (`bloom_intensity.cultivar_offsets`), as in the daily run.
-# MAGIC - **⚠ The model is registered as a low-confidence draft.** The report says so to the grower. Read §4's check
-# MAGIC   against satellite bloom before publishing to prod.
+# MAGIC - **Forecast:** read from `area_almond_bloom_results_history`, written by the daily run of `PhytechGit/almond_bloom_forecast`.
+# MAGIC   This notebook doesn't run the model. It only works out the chill curves, from Phytech's daily temperatures.
+# MAGIC - **⚠ The model is registered as a low-confidence draft.** The report says so to the grower. Read §4's summary
+# MAGIC   before publishing to prod.
 # MAGIC - **Scope:** non-archived areas inside the model's California box with an Almond project, on a company whose
 # MAGIC   `salesforce_account_type = Customer` and `test_account = false`. Areas with no almond data in the last
 # MAGIC   `ACTIVE_DAYS` (365) days are skipped. Pick clients in the `clients` dropdown (§1).
@@ -23,33 +22,6 @@
 # MAGIC
 # MAGIC > **Order (skill):** `dry_run=true` → **DEV** (your own address in `extra_emails`) → check the Personal Area →
 # MAGIC > `env=prod` **only after explicit OK**.
-
-# COMMAND ----------
-
-# MAGIC %md
-# MAGIC ## 0 · Install the model from git  (restarts Python)
-# MAGIC
-# MAGIC The model repo is private, so the install reads a GitHub token with read access to it from a Databricks secret:
-# MAGIC scope `github`, key `pat` (one-time setup: `databricks secrets create-scope github`, then
-# MAGIC `databricks secrets put-secret github pat`). This works on serverless. Never type the token in this notebook.
-# MAGIC Pin `@develop` to a tag or commit for a reproducible Job. `--no-deps`: the model needs only numpy and pandas,
-# MAGIC which are already installed.
-
-# COMMAND ----------
-
-try:
-    github_token = dbutils.secrets.get(scope="github", key="pat")
-except Exception as e:
-    github_token = None
-    print(f"Secret not found: {e}")
-
-# COMMAND ----------
-
-# MAGIC %pip install --quiet --no-deps git+https://github.com/PhytechGit/almond_bloom_forecast.git@develop
-
-# COMMAND ----------
-
-dbutils.library.restartPython()
 
 # COMMAND ----------
 
@@ -64,6 +36,7 @@ dbutils.widgets.dropdown("send_to_grower", "false", ["true", "false"], "Send to 
 dbutils.widgets.text("extra_emails", "", "Additional recipient emails (added to every client)")
 dbutils.widgets.text("issue_date", "", "Issue date YYYY-MM-DD (blank = today in California)")
 dbutils.widgets.text("catalog", "prod", "Data catalog (prod, or phytech_dev_<id>)")
+dbutils.widgets.text("results_schema", "prod.default", "Where the calculation run writes its results (catalog.schema)")
 dbutils.widgets.text("exclude_companies", "5514,8816,9707,9824,10002,14931,15027,66864,76830,108906", "Company names/ids to skip (comma-separated; e.g. trials)")
 dbutils.widgets.dropdown("preview_reports", "1", ["0", "1", "3"], "Reports to preview in §5 (0 = none, fastest)")
 
@@ -78,15 +51,18 @@ PREVIEW_REPORTS = int(dbutils.widgets.get("preview_reports"))
 EXTRA_EMAILS   = [e.strip().lower() for e in dbutils.widgets.get("extra_emails").replace(";", ",").split(",") if e.strip()]
 CATALOG        = dbutils.widgets.get("catalog").strip() or "prod"
 G              = f"{CATALOG}.gold"
+RESULTS_SCHEMA = dbutils.widgets.get("results_schema").strip() or "prod.default"
 ISSUE_STR      = dbutils.widgets.get("issue_date").strip()
 TODAY          = dt.datetime.now(ZoneInfo("America/Los_Angeles")).date()
 ISSUE          = dt.date.fromisoformat(ISSUE_STR) if ISSUE_STR else TODAY
 def _current_season(d): return d.year + 1 if (d.month, d.day) >= (11, 1) else d.year
 CURRENT_SEASON = _current_season(ISSUE)
 EXCLUDE_COMPANIES = [x.strip() for x in dbutils.widgets.get("exclude_companies").replace(";", ",").split(",") if x.strip()]
+CA_BBOX           = (32.0, 42.0, -125.0, -114.1)   # California: min/max latitude, min/max longitude (as in the model repo)
+MAX_CALC_AGE      = 7        # skip areas whose latest forecast was calculated more than this many days before the issue date
 ACTIVE_DAYS       = 365      # skip areas whose latest almond data is older than this many days before the issue date
 
-print(f"env={ENV}  dry_run={DRY_RUN}  issue={ISSUE}  current_season={CURRENT_SEASON}  catalog={CATALOG}")
+print(f"env={ENV}  dry_run={DRY_RUN}  issue={ISSUE}  current_season={CURRENT_SEASON}  catalog={CATALOG}  results={RESULTS_SCHEMA}")
 print(f"send_to_grower={SEND_TO_GROWER}  extra_emails={EXTRA_EMAILS}  exclude={EXCLUDE_COMPANIES}")
 
 # COMMAND ----------
@@ -114,7 +90,6 @@ def get_almond_areas(issue=ISSUE, active_days=ACTIVE_DAYS, exclude=EXCLUDE_COMPA
     """One row per active almond area of a California customer: company_id, company_name, area_id, area_name.
     The client is the company on the area's latest almond projects. California is the model's own box on the mean plot
     position (the daily run's rule), because the areas table has no state."""
-    from process.regions import CA_BBOX
     la0, la1, lo0, lo1 = CA_BBOX
     start = issue - dt.timedelta(days=active_days)
     areas = query_pandas(f"""
@@ -161,33 +136,34 @@ print(f"clients: {'All' if not _picked else [_names.get(i, i) for i in sorted(_p
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## 2 · California model from the git repo + chill-chart curves
+# MAGIC ## 2 · Varieties and chill curves
 
 # COMMAND ----------
 
-from almond_bloom import (forecast_bloom, bloom_overlap, load_model,
-                          hourly_from_daily, utah_units, dynamic_portions)
-from almond_bloom.forecast import available_seasons
-from almond_bloom.registry import read_version
-from almond_bloom.weather import fill_missing_temps
-from bloom_intensity.cultivar_offsets import CULTIVAR_BLOOM_OFFSETS, offset_days
-from bloom_intensity.varieties import clean_variety, MAIN_CULTIVAR
+# Usual bloom of each variety in days from the area's date (about Nonpareil), from University of California trials.
+# Copied from bloom_intensity/cultivar_offsets.py in the model repo, which holds the sources. The calculation run writes only
+# the varieties Phytech has on the area; these fill in the others. §4 warns if the two no longer agree.
+CULTIVAR_BLOOM_OFFSETS = {
+    "Sonora": -6.1, "Ne Plus Ultra": -6.0, "Avalon": -4.3, "Winters": -3.5, "Peerless": -2.0, "Aldrich": -2.0,
+    "Jenette": -1.5, "Fritz": -1.0, "Independence": -1.0, "Shasta": -1.0, "Bennett-Hickman": -0.3, "Supareil": -0.3,
+    "Price": -0.1, "Durango": 0.7, "Yorizane": 0.7, "Wood Colony": 1.2, "Carmel": 1.4, "Monterey": 1.6, "Folsom": 3.3,
+    "Kester": 3.3, "Butte": 3.6, "Padre": 4.5, "Mission": 5.2, "Livingston": 5.4, "Ruby": 9.4,
+}
+MAIN_CULTIVAR = "Nonpareil"
+def offset_days(cv): return CULTIVAR_BLOOM_OFFSETS.get(cv, 0.0)
 
-MODEL         = load_model(region="CA")              # current California model in the repo registry
-MODEL_VERSION = MODEL.version
-MODEL_META    = read_version(MODEL_VERSION, region="CA")["meta"]
-CONFIDENCE    = MODEL_META.get("confidence", "low")
-assert set(MODEL.requirements) == {"block"}, (
-    f"{MODEL_VERSION} is not a block-level model ({sorted(MODEL.requirements)}); this notebook adds variety offsets to a block date")
-assert "B50" in MODEL_META.get("target", "") or "50%" in MODEL_META.get("target", ""), (
-    f"{MODEL_VERSION} predicts {MODEL_META.get('target')!r}, not 50% bloom; the report's wording would be wrong")
+VARIETY_ALIASES = {"non pareil": "Nonpareil", "np": "Nonpareil", "parpareil": "Nonpareil", "indepenence": "Independence",
+                   "supereil": "Supareil", "woodcolony": "Wood Colony", "bennett hickman": "Bennett-Hickman"}
+_KNOWN = {v.lower(): v for v in [MAIN_CULTIVAR, *CULTIVAR_BLOOM_OFFSETS]}
+def clean_variety(name):
+    """Phytech variety name → clean name, as in the calculation run; None for an unnamed block."""
+    n = " ".join(str(name or "").split())
+    return VARIETY_ALIASES.get(n.lower()) or _KNOWN.get(n.lower()) or n or None
 
-# How far the model was from the satellite-observed 50% bloom in each season it was fitted on (+ = model too late).
-# In-sample, from the model's own registry record; empty if a later version doesn't record it.
-SEASON_CHECK = {int(k): v for k, v in MODEL_META.get("validation", {}).get("ebi_b50_in_sample", {}).items() if k.isdigit()}
+# How far the model was from the satellite-observed 50% bloom, per model version and season (+ = model too late).
+# In-sample, from the model's registry record. Add a line when a new version goes live; without one, no note is shown.
+SEASON_CHECKS = {"v20261227-ca": {2022: -2.99, 2024: 1.04, 2025: -1.15, 2026: 7.98}}
 BIG_MISS_DAYS = 5                                    # a past season missed by this much gets a note in the report
-print(f"almond_bloom (git): CA {MODEL_VERSION} · confidence {CONFIDENCE} · status {MODEL_META.get('status')} · "
-      f"model error ±{MODEL.residual_sd:.1f} d")
 
 BLOCK_LABEL = "Area average"                         # areas with no variety recorded start with one row, at the block date
 MODEL_VARIETIES = [MAIN_CULTIVAR] + sorted(CULTIVAR_BLOOM_OFFSETS)   # every variety the model has a trial offset for
@@ -197,23 +173,71 @@ def own_varieties(aid):
     """The varieties recorded on the area (selected when the report opens), or the area average if none is."""
     return AREA_VARIETIES.get(aid) or [BLOCK_LABEL]
 
-def expand_varieties(fc, names):
-    """The block forecast (one row) as one row per variety, shifted by its UC-trial offset, in bloom order: the area's
-    own `names` plus every other variety the model knows. Whole-day shifts, the same rule as
-    process.light_run.expand_to_cultivars in the daily run."""
-    base, rows = fc.iloc[0].to_dict(), []
-    for cv in sorted({*names, *MODEL_VARIETIES}, key=lambda c: (offset_days(c), c)):
-        shift = pd.Timedelta(days=int(round(offset_days(cv))))
-        rows.append({**base, "cultivar": cv, **{c: (pd.Timestamp(base[c]) + shift).date() for c in DATE_COLS}})
-    out = pd.DataFrame(rows)[list(fc.columns)]
-    return out, bloom_overlap(out)
+def expand_varieties(rows, names):
+    """One area and season from the results table (one row per variety, or one `block` row) → one row per variety, in bloom
+    order. Varieties the run didn't write (from `names`, and every other one with a trial offset) are the area's date plus
+    their offset, in whole days: the same rule the run uses."""
+    have = {BLOCK_LABEL if r["variety"] == "block" else r["variety"]: r for r in rows}
+    ref_cv = next((c for c in (BLOCK_LABEL, MAIN_CULTIVAR) if c in have), sorted(have)[0])
+    days = lambda cv: int(round(offset_days(cv)))
+    out = []
+    for cv in sorted({*have, *names, *MODEL_VARIETIES}, key=lambda c: (offset_days(c), c)):
+        r, shift = (have[cv], 0) if cv in have else (have[ref_cv], days(cv) - days(ref_cv))
+        out.append({**r, "cultivar": cv, **{c: (pd.Timestamp(r[c]) + pd.Timedelta(days=shift)).date() for c in DATE_COLS}})
+    return pd.DataFrame(out)
 
 # ---- chill-accumulation CHART curves (visualisation only) --------------------
-# Dynamic (chill portions), chill hours and Utah, from the same hourly reconstruction the model uses.
+# Dynamic (chill portions), chill hours and Utah. The three functions are the model repo's own (almond_bloom/thermal.py).
+import math
+
+def hourly_from_daily(tmin: np.ndarray, tmax: np.ndarray) -> np.ndarray:
+    """Rebuild 24 hourly temperatures per day from daily min/max.
+
+    Tmin at 06:00, Tmax at 15:00, half-sine rise, cosine decay toward the next day's Tmin,
+    linear pre-dawn fall from the previous day's evening. Returns array of len(tmin)*24.
+    """
+    tn = np.asarray(tmin, float); tx = np.asarray(tmax, float); n = len(tn)
+    out = np.empty(n * 24)
+    for i in range(n):
+        tn_next = tn[i + 1] if i + 1 < n else tn[i]
+        tx_prev = tx[i - 1] if i > 0 else tx[i]
+        for h in range(24):
+            if h < 6:
+                t = tn[i] + (tx_prev - tn[i]) * (6 - h) / 15
+            elif h <= 15:
+                t = tn[i] + (tx[i] - tn[i]) * (0.5 - 0.5 * math.cos(math.pi * (h - 6) / 9))
+            else:
+                t = tn_next + (tx[i] - tn_next) * (0.5 + 0.5 * math.cos(math.pi * (h - 15) / 15))
+            out[i * 24 + h] = t
+    return out
+
+def utah_units(T: np.ndarray) -> np.ndarray:
+    """Hourly Utah chill units (Richardson et al. 1974), including warm-hour penalties."""
+    T = np.asarray(T, float)
+    return np.select([T <= 1.4, T <= 2.4, T <= 9.1, T <= 12.4, T <= 15.9, T <= 18.0],
+                     [0.0, 0.5, 1.0, 0.5, 0.0, -0.5], -1.0)
+
+def dynamic_portions(T: np.ndarray) -> np.ndarray:
+    """Cumulative chill portions, Dynamic model (Fishman et al. 1987), hourly input."""
+    e0, e1, a0, a1, slp, tet = 4153.5, 12888.8, 139500.0, 2.567e18, 1.6, 277.0
+    aa, ee = a0 / a1, e1 - e0
+    TK = np.asarray(T, float) + 273.0
+    ft = slp * tet * (TK - tet) / TK
+    sr = np.exp(ft); xi = sr / (1 + sr)
+    xs = aa * np.exp(ee / TK); ak1 = a1 * np.exp(-e1 / TK)
+    out = np.zeros(len(TK)); E = 0.0; cum = 0.0
+    for i in range(len(TK)):
+        x = xs[i] - (xs[i] - E) * math.exp(-ak1[i])
+        if x >= 1:
+            d = x * xi[i]; E = x - d; cum += d
+        else:
+            E = x
+        out[i] = cum
+    return out
+
 CHILL_END = (3, 15)                                  # the chart runs 1 Nov → 15 Mar, past the latest usual variety
 def season_thermal(daily, season):
-    d = (daily.assign(date=pd.to_datetime(daily["date"])).dropna(subset=["tn", "tx"])
-         .sort_values("date").drop_duplicates("date"))
+    d = daily.dropna(subset=["tn", "tx"]).sort_values("date").drop_duplicates("date")
     d = d[(d["date"] >= pd.Timestamp(season - 1, 11, 1)) & (d["date"] <= pd.Timestamp(season, *CHILL_END))]
     if not len(d):
         return dict(doy=np.array([]), utah=np.array([]), cp=np.array([]), ch=np.array([]))
@@ -289,64 +313,78 @@ AREA_GROWERS = {aid: sorted(set(rcp[rcp.area_id == aid].email)) for aid in set(r
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## 4 · Forecast every almond area × season (git California model)
+# MAGIC ## 4 · Read the forecasts from the calculation tables
 # MAGIC
-# MAGIC Station days are **not** shifted to the grid scale here (`harmonise_stations=False`): that correction is
-# MAGIC Israeli, and the California model was fitted without it. Areas without one complete past winter
-# MAGIC (1 Nov – 30 Apr) can't be forecast and are listed below.
+# MAGIC Per area and season, the latest successful calculation on or before the issue date. This season's must be at most
+# MAGIC `MAX_CALC_AGE` days old. A past season is shown only if it was calculated on or after 1 April, when bloom is over
+# MAGIC (backfill the run with calc date 30 April to add past seasons).
 
 # COMMAND ----------
 
-# area_reports[aid][season] = {area_id, area_name, fc, ov}. Seasons are per area (each area's own weather span).
 import time
 
-def forecast_area(aid, at):
-    """Everything for one area, from its own weather rows `at`: ({season: report}, errors, prepared weather)."""
-    reports, errs = {}, []
-    is_fc = at["is_forecast"].fillna(False).astype(bool)
-    if is_fc.all():                                        # also true for an area with no weather rows
-        return {}, [{"season": CURRENT_SEASON, "area_id": aid, "error": "no observed weather"}], None
-    seasons = sorted((s for s in (set(available_seasons(at.loc[~is_fc, ["date"]])) | {CURRENT_SEASON})
-                      if CURRENT_SEASON - 7 <= s <= CURRENT_SEASON), reverse=True)
-    for season in seasons:
-        try:
-            block = forecast_bloom(aid, season, ISSUE, temps=at, varieties=["block"], model=MODEL, harmonise_stations=False)
-            fc, ov = expand_varieties(block, own_varieties(aid))
-            reports[season] = {"area_id": aid, "area_name": AREA_NAME.get(aid, f"area {aid}"), "fc": fc, "ov": ov}
-        except Exception as e:
-            errs.append({"season": season, "area_id": aid, "error": str(e)})
-    if CURRENT_SEASON not in reports:                      # a report without this season's forecast is no use to a grower
-        return {}, errs, None
-    t = at.copy()
-    if t["tn"].isna().any() or t["tx"].isna().any():
-        t = fill_missing_temps(t, reference=t[~is_fc & (t["date"] <= pd.Timestamp(ISSUE))])
-    return reports, errs, t
-
 _t0 = time.time()
-_by_area = dict(tuple(temps.groupby("area_id")))
-area_reports, AREA_PREP, errors = {}, {}, []
-for i, aid in enumerate(ALL_AREA_IDS, 1):
-    area_reports[aid], _errs, _prep = forecast_area(aid, _by_area.get(aid, temps.iloc[:0]))
-    errors += _errs
-    if area_reports[aid]: AREA_PREP[aid] = _prep
-    if i in (1, 5) or i % 25 == 0:                         # progress, so a slow run shows early
-        print(f"  {i}/{len(ALL_AREA_IDS)} areas · {time.time() - _t0:.1f} s", flush=True)
-AREAS_WITH_DATA = [aid for aid in ALL_AREA_IDS if area_reports[aid]]
-print(f"{len(AREAS_WITH_DATA)}/{len(ALL_AREA_IDS)} areas have a {CURRENT_SEASON} forecast ({time.time() - _t0:.1f} s)")
-for e in errors:
-    if not area_reports[e["area_id"]] and e["season"] == CURRENT_SEASON:
-        print(f"  – no forecast: {AREA_NAME.get(e['area_id'])} ({e['area_id']}): {e['error']}")
-assert AREAS_WITH_DATA, "No area produced a forecast. First errors: " + str(errors[:5])
+RESULTS = query_pandas(f"""
+  SELECT area_id, season, calc_date, variety, {", ".join(DATE_COLS)}, n_past_winters, quality_flags, model_version
+  FROM {RESULTS_SCHEMA}.area_almond_bloom_results_history
+  WHERE area_id IN ({ids_sql}) AND season BETWEEN {CURRENT_SEASON - 7} AND {CURRENT_SEASON}
+    AND calc_date <= DATE('{ISSUE}') AND variety <> '*' AND bloom_50_likely IS NOT NULL
+  QUALIFY calc_date = MAX(calc_date) OVER (PARTITION BY area_id, season)
+""")
+RESULTS["calc_date"] = pd.to_datetime(RESULTS["calc_date"]).dt.date
+print(f"{len(RESULTS):,} forecast rows ({time.time() - _t0:.1f} s)")
+assert len(RESULTS), (f"No forecasts for these areas in {RESULTS_SCHEMA}.area_almond_bloom_results_history up to {ISSUE}. "
+                      "Run the calculation for California first (run.py --region CA --areas … --databricks-mirror).")
 
-# sanity check before publishing: the block date per season next to the model's recorded miss against satellite bloom
-_chk = pd.DataFrame([{"season": s, "block_b50": (pd.Timestamp(r["fc"].bloom_50_likely.iloc[0])
-                      - pd.Timedelta(days=int(round(offset_days(r["fc"].cultivar.iloc[0])))))}
-                     for a in AREAS_WITH_DATA for s, r in area_reports[a].items()])
-_chk["doy"] = [(d - pd.Timestamp(s, 1, 1)).days for s, d in zip(_chk.season, _chk.block_b50)]
+# area_reports[aid][season] = {area_id, area_name, calc_date, model_version, fc}
+area_reports, skipped = {aid: {} for aid in ALL_AREA_IDS}, {}
+for (aid, season), g in RESULTS.groupby(["area_id", "season"]):
+    aid, season, calc = int(aid), int(season), g.calc_date.iloc[0]
+    if season == CURRENT_SEASON and (ISSUE - calc).days > MAX_CALC_AGE:
+        skipped[aid] = f"latest forecast is from {calc}"
+        continue
+    if season != CURRENT_SEASON and calc < dt.date(season, 4, 1):
+        continue
+    if season == CURRENT_SEASON:                           # varieties the run found on the area count as its own
+        AREA_VARIETIES[aid] = sorted({*AREA_VARIETIES[aid], *(set(g.variety) - {"block"})})
+    area_reports[aid][season] = {"area_id": aid, "area_name": AREA_NAME.get(aid, f"area {aid}"), "calc_date": calc,
+                                 "model_version": g.model_version.iloc[0], "rows": g.to_dict("records")}
+for aid in ALL_AREA_IDS:
+    if CURRENT_SEASON not in area_reports[aid]:            # a report without this season's forecast is no use to a grower
+        area_reports[aid] = {}
+        skipped.setdefault(aid, f"no {CURRENT_SEASON} forecast in the table")
+    for rep in area_reports[aid].values():
+        rep["fc"] = expand_varieties(rep.pop("rows"), own_varieties(aid))
+
+AREAS_WITH_DATA = [aid for aid in ALL_AREA_IDS if area_reports[aid]]
+print(f"{len(AREAS_WITH_DATA)}/{len(ALL_AREA_IDS)} areas have a {CURRENT_SEASON} forecast")
+for aid, why in sorted(skipped.items()):
+    print(f"  – skipped: {AREA_NAME.get(aid)} ({aid}): {why}")
+assert AREAS_WITH_DATA, f"No area has a {CURRENT_SEASON} forecast from the last {MAX_CALC_AGE} days."
+
+# checks before publishing: model version, dates per season, data flags, and variety gaps against the offsets above
+_now = RESULTS[(RESULTS.season == CURRENT_SEASON) & RESULTS.area_id.isin(AREAS_WITH_DATA)]
+print("model versions:", _now.groupby("model_version").area_id.nunique().to_dict(),
+      "· calculated:", ", ".join(str(d) for d in sorted(set(_now.calc_date))))
+_chk = pd.DataFrame([{"season": s, "doy": (_r.bloom_50_likely - dt.date(s, 1, 1)).days}
+                     for a in AREAS_WITH_DATA for s, r in area_reports[a].items()
+                     for _r in r["fc"].itertuples() if _r.cultivar == MAIN_CULTIVAR])
 for s, g in _chk.groupby("season"):
-    miss = SEASON_CHECK.get(int(s))
-    print(f"  {s}: median block 50% bloom {(pd.Timestamp(s, 1, 1) + pd.Timedelta(days=int(g.doy.median()))):%b %-d} ({len(g)} areas)"
-          + (f" · model vs satellite: {miss['bias']:+.1f} d on average, {miss['mae']:.1f} d mean error" if miss else ""))
+    print(f"  {s}: median Nonpareil 50% bloom {(dt.date(s, 1, 1) + dt.timedelta(days=int(g.doy.median()))):%b %-d} ({len(g)} areas)")
+_flags = _now[_now.quality_flags.fillna("").ne("")].drop_duplicates("area_id")
+for r in _flags.itertuples():
+    print(f"  ⚠ {AREA_NAME.get(r.area_id)} ({r.area_id}): {r.quality_flags}")
+_base = pd.to_datetime(_now.bloom_50_likely) - pd.to_timedelta([int(round(offset_days(v))) for v in _now.variety], unit="D")
+_odd = _base.groupby(_now.area_id).nunique()
+if (_odd > 1).any():
+    print(f"⚠ variety gaps in the table differ from CULTIVAR_BLOOM_OFFSETS in areas {list(_odd[_odd > 1].index)}: update §2")
+
+# weather for the chill curves
+def fill_temps(t):
+    """A day missing only its min or max gets it from the other one and the month's median daily range."""
+    rng = (t.tx - t.tn).groupby(t.date.dt.month).transform("median")
+    return t.assign(tn=t.tn.fillna(t.tx - rng), tx=t.tx.fillna(t.tn + rng))
+AREA_PREP = {int(aid): fill_temps(t) for aid, t in temps.groupby("area_id") if area_reports.get(int(aid))}
 
 # COMMAND ----------
 
@@ -571,17 +609,16 @@ def chill_svg(aid, mk, seasons, CR, shown=None):
     return "".join(p)
 
 # ---- bloom timeline (HTML rows so hiding a variety reflows cleanly) ----
-def bloom_timeline(fc, ov, prev=None, prev_year=None):
+def bloom_timeline(fc, prev=None, prev_year=None):
     prev = prev or {}
     rows = list(fc.itertuples())
     _ok = {cv: i for i, cv in enumerate(order_cultivars([r.cultivar for r in rows]))}   # bloom order
     rows = sorted(rows, key=lambda r: _ok.get(r.cultivar, 99))
-    idx = {r.cultivar: i for i, r in enumerate(rows)}
     ovset = {i: set() for i in range(len(rows))}
-    for o in (ov.itertuples() if len(ov) else []):
-        if o.variety_a in idx and o.variety_b in idx and int(o.overlap_days) > 0:
-            a, b = idx[o.variety_a], idx[o.variety_b]
-            ovset[a].add(b); ovset[b].add(a)
+    for i, a in enumerate(rows):                          # overlap = a shared day in the 10–80% bloom windows
+        for j, b in enumerate(rows[:i]):
+            if max(a.bloom_10_likely, b.bloom_10_likely) <= min(a.bloom_80_likely, b.bloom_80_likely):
+                ovset[i].add(j); ovset[j].add(i)
     lo = min(_d(r.bloom_50_early) for r in rows) - dt.timedelta(days=2)
     hi = max(_d(r.bloom_50_late) for r in rows) + dt.timedelta(days=2)
     span = max(1, (hi - lo).days)
@@ -646,11 +683,11 @@ def bee_window(fc, season, shown=None):
       <span class="beepill"><b class="beedays">~{days} days</b></span></div>"""
 
 def card(rep, season, prev=None, shown=None):
-    fc, ov = rep["fc"], rep["ov"]; r0 = fc.iloc[0]
-    n = int(r0.n_scenarios)
-    asof = (f"as of {_lab(ISSUE)}, {ISSUE.year} · based on {n} past winter{'s' if n != 1 else ''}" if season == CURRENT_SEASON
+    fc = rep["fc"]; n = fc.iloc[0].n_past_winters
+    based = f" · based on {int(n)} past winter{'s' if n != 1 else ''}" if pd.notna(n) else ""
+    asof = (f"calculated {_lab(rep['calc_date'])}, {rep['calc_date'].year}{based}" if season == CURRENT_SEASON
             else "model estimate from the full season's weather, not an observed date")
-    miss = SEASON_CHECK.get(season, {}).get("bias", 0) if season != CURRENT_SEASON else 0
+    miss = SEASON_CHECKS.get(rep["model_version"], {}).get(season, 0) if season != CURRENT_SEASON else 0
     note = (f'<div class="canote">In {season}, satellite images showed California almonds blooming about <b>{abs(miss):.0f} days '
             f'{"earlier" if miss > 0 else "later"}</b> than this model estimates, on average.</div>' if abs(miss) >= BIG_MISS_DAYS else "")
     trows = list(fc.itertuples())
@@ -666,7 +703,7 @@ def card(rep, season, prev=None, shown=None):
       <div class="ah"><span class="nm" dir="auto">{rep['area_name']}</span>
         <span class="meta">area {rep['area_id']} · {asof}</span></div>
       {note}
-      {bloom_timeline(fc, ov, prev, season - 1)}
+      {bloom_timeline(fc, prev, season - 1)}
       {bee_window(fc, season, shown)}
       <details class="tblexp"><summary>Variety table</summary>
       <table><tr><th>Variety</th><th>Likely 50%</th><th>Range (10–90%)</th><th>10–80% bloom</th></tr>{tbl}</table></details>
@@ -874,11 +911,11 @@ def build_report(aid, show_title=True):
     foot = ("The varieties shown are those recorded for this area in Phytech; add others with \"Add other varieties\". "
             "Hover one to highlight the varieties its bloom overlaps; the shaded strip is when all selected varieties are in bloom. "
             "Dates are the likely 50%-bloom day; the light band is the 10–90% range and the solid bar the likely 10–80% bloom window. "
-            "Season tabs: the current season as of the issue date; earlier seasons are the model run on that season's full weather. "
+            "Season tabs: the current season as of its calculation date; earlier seasons are the model run on that season's full weather. "
             "The model gives one date per area. Each variety is that date plus its usual lead or lag in University of California "
             "variety trials, so the gaps between varieties are the same every season. "
             "Bee hives: colonies in by the earliest variety's ~10% bloom, out once the latest is past ~80%. "
-            f"Weather: Phytech daily area climate. Model {MODEL_VERSION}, fitted to satellite-observed bloom.")
+            f"Weather: Phytech daily area climate. Model {area_reports[aid][newest]['model_version']}, fitted to satellite-observed bloom.")
     if unlisted:
         foot += f" No trial data for {_html.escape(', '.join(unlisted))}: shown at the area's date."
     if BLOCK_LABEL in CULTIVARS:

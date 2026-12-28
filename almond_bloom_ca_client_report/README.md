@@ -8,12 +8,30 @@ only) and publishes each to that client's Phytoweb **Personal Area**. Same struc
 The California model is registered as `status: draft`, `confidence: low` in
 [`almond_bloom_forecast`](https://github.com/PhytechGit/almond_bloom_forecast). It is fitted to satellite bloom, not to
 field dates, and its fit on 2026 is about 8 days late on average. The report tells the grower it is an early version, and
-adds a note to any past season the model missed by 5 days or more. §4 prints the model's date per season next to
-its recorded miss. Check it before publishing to prod.
+adds a note to any past season the model missed by 5 days or more. §4 prints the median date per season, the model version
+and any data flags. Check them before publishing to prod.
 
-## Setup (once)
-Store a GitHub token with read access to the model repo as a Databricks secret, scope `github`, key `pat`. §0 reads it
-from there, which works on serverless. Never type the token in the notebook.
+## Where the forecast comes from
+The model doesn't run here. The daily run of `almond_bloom_forecast` writes the forecasts, and this notebook reads them:
+
+| Shown in the report | Source |
+|---|---|
+| Bloom dates and ranges, past winters used, model version | `prod.default.area_almond_bloom_results_history` (widget `results_schema`) |
+| Chill curves, and the chill part of the title | worked out here from Phytech's daily temperatures; the results table has only Utah chill, one value per run |
+| Varieties the run didn't write | the area's date + the variety's fixed offset (§2, copied from the model repo) |
+
+The run must cover California, with the Databricks copy switched on. Without `--areas` or `--projects` it forecasts Israel only:
+
+```bash
+python run.py --region CA --areas <area ids> --databricks-mirror
+# once, for the past-season tabs (repeat per season):
+python run.py --region CA --areas <area ids> --backfill-from 2026-04-30 --backfill-to 2026-04-30 --databricks-mirror
+```
+
+- This season's forecast must be at most 7 days old on the issue date (`MAX_CALC_AGE`); older areas are skipped and listed.
+- A past season shows only if it was calculated on or after 1 April of that season. Without a backfill, the report has the
+  current season only.
+- When a new model version changes the offsets or its miss per season, update `CULTIVAR_BLOOM_OFFSETS` and `SEASON_CHECKS` in §2.
 
 ## What differs from the Israeli report
 | | Israel | California |
@@ -44,10 +62,10 @@ Each report has its own title, e.g. "50 days to bloom and 33 chill units to gain
 - Non-archived areas inside the model's California box, with almond data in the 365 days before the issue date, on a
   company with `salesforce_account_type = Customer` and `test_account = false`.
 - `exclude_companies` drops demo, trial, university and vendor accounts by default (ids only: this repo is public).
-- An area needs one complete past winter (1 Nov – 30 Apr) of weather. §4 lists the areas that have none.
+- An area needs a forecast in the results table. §4 lists the areas that have none.
 
 ## Running it
-1. Run §0 and §1. The **Clients to send the report to** dropdown appears at the top: untick `All` and tick one or more
+1. Run §1. The **Clients to send the report to** dropdown appears at the top: untick `All` and tick one or more
    clients. Only they are built and published.
 2. First run: `env = dev`, `dry_run = true`, your own address in `extra_emails`, one client.
 3. `dry_run = false` to publish to the DEV Personal Area, and check it there.
