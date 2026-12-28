@@ -388,6 +388,39 @@ def chill_requirements(aid, mks=("cp", "tmp")):
             CR[mk][cv] = float(np.mean(vals)) if vals else None
     return CR
 
+# ---- report title: "X days to bloom and Y chill units to gain" ----
+def bloom_headline(aid, CR):
+    """What the title counts down to: the first variety to reach 50% bloom this season, and the chill portions that same
+    variety still has to gain after the issue date (its requirement proxy minus the chill gained so far).
+    None if the area has no current-season forecast; `gain` is None if the chill can't be compared."""
+    if CURRENT_SEASON not in area_reports[aid]: return None
+    first = min(area_reports[aid][CURRENT_SEASON]["fc"].itertuples(), key=lambda r: (_d(r.bloom_50_likely), r.cultivar))
+    h = {"cultivar": first.cultivar, "bloom": _d(first.bloom_50_likely), "days": (_d(first.bloom_50_likely) - ISSUE).days,
+         "need": CR.get("cp", {}).get(first.cultivar), "have": None, "gain": None}
+    th, issue_doy = _season_th(aid, CURRENT_SEASON), (ISSUE - dt.date(CURRENT_SEASON, 1, 1)).days + 1
+    if th is not None and h["need"] is not None:
+        i = int(np.searchsorted(th["doy"], issue_doy, side="right")) - 1      # last day up to the issue date
+        if i >= 0 and issue_doy - th["doy"][i] <= 3:                          # older chill would overstate what is missing
+            h["have"] = float(th["cp"][i])
+            h["gain"] = max(0, math.ceil(h["need"] - h["have"]))
+    return h
+
+def headline_text(h):
+    if h is None: return "Almond bloom forecast"
+    if h["days"] <= 0: return "Your almonds are in bloom"
+    days = f"{h['days']} day{'' if h['days'] == 1 else 's'} to bloom"
+    if h["gain"] is None: return days
+    if h["gain"] == 0: return f"{days}, chill requirement reached"
+    return f"{days} and {h['gain']} chill unit{'' if h['gain'] == 1 else 's'} to gain"
+
+def headline_note(h):
+    """One line under the area report's title: which variety and numbers the title uses."""
+    if h is None: return ""
+    note = f"Counted to 50% bloom of the first variety, {h['cultivar']} (about {_lab(h['bloom'])})"
+    if h["have"] is not None:
+        note += f". Chill so far: {h['have']:.1f} of about {h['need']:.1f} chill portions (CP)"
+    return f'<div class="sub" dir="ltr">{note}, as of {_lab(ISSUE)}.</div>'
+
 # ---- chill accumulation chart: all seasons overlaid; the selected season bold, the rest shaded ----
 CHILL_WINDOW = (-60, 60)                                                 # 1 Nov → 1 Mar
 CHILL_MONTHS = [("1 Nov", -60), ("1 Dec", -30), ("1 Jan", 1), ("1 Feb", 32), ("1 Mar", 60)]
@@ -850,8 +883,8 @@ def build_report(aid):
     css = CSS_STATIC + tabcss + scmpcss + cmcss + varcss
     viewradios ='<input class="vw" type="radio" name="view" id="vw-bloom" checked><input class="vw" type="radio" name="view" id="vw-chill">'
     viewtabs = '<div class="viewtabs"><label class="vwt" for="vw-bloom">Bloom timeline</label><label class="vwt" for="vw-chill">Chill accumulation</label></div>'
-    # Email teaser (the push/title the grower sees). Swap this line for any of the alternatives you prefer.
-    subject = f"🌸 Bloom watch — when {name} will flower this season"
+    head = bloom_headline(aid, CR)
+    title = headline_text(head)
     chartblk = ((f'<div class="csec"><div class="clab">Chill accumulation · 1 Nov → 1 Mar</div>'
                  f'<div class="csub">The current season ({CURRENT_SEASON}) is always bold; earlier seasons are shaded — pick which to include below. Current season is solid to the issue date, dashed = forecast. Each dot = a variety at its bloom date (×) and chill requirement (y) for the current season (ⓘ for values). The amber band marks the bee / pollination window (hives in → out).</div>'
                  f'<div class="cmtabs">{cmlabels}{infochips}</div>')
@@ -863,10 +896,11 @@ def build_report(aid):
                    f'<span class="cl"><i class="dot" style="background:#8a8a8e"></i>variety · bloom date × chill requirement</span>'
                    f'<span class="cl"><i class="band" style="background:#f2b705"></i>bee / pollination window</span></div></div>')) if charts else ""
     html = f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1"><title>{subject}</title>
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>{title}</title>
 <link href="https://fonts.googleapis.com/css2?family=Source+Sans+3:wght@400;600;700&display=swap" rel="stylesheet">
 <style>{css}</style></head><body><div class="wrap">
-<div class="hero"><img class="herophoto" src="data:image/jpeg;base64,{HERO_B64}" alt="Almond blossom"><div class="herobadge"><img src="data:image/png;base64,{LOGO_B64}" alt="Phytech"></div><div class="herotext"><div><h1>Almond bloom forecast</h1><div class="ha" dir="ltr"><bdi>{name}</bdi> · area {aid}</div></div></div></div>
+<div class="hero"><img class="herophoto" src="data:image/jpeg;base64,{HERO_B64}" alt="Almond blossom"><div class="herobadge"><img src="data:image/png;base64,{LOGO_B64}" alt="Phytech"></div><div class="herotext"><div><h1>{title}</h1><div class="ha" dir="ltr">Almond bloom forecast · <bdi>{name}</bdi> · area {aid}</div></div></div></div>
+{headline_note(head)}
 <div class="sub" dir="ltr"><bdi>{name}</bdi> · area {aid} · {model_desc} · switch between the bloom timeline and the chill-accumulation chart, toggle varieties, pick a season:</div>
 {checks}{cmradios}{radios}{viewradios}{scmpchecks}
 {viewtabs}
@@ -876,26 +910,25 @@ def build_report(aid):
 <div class="panels">{panels}</div>
 <div class="foot">{foot}</div>
 </div>{JS}{beejs}{SIZE_JS}</body></html>"""
-    return subject, html
+    return head, html
 
 # one report PER CLIENT, aggregating the client's almond areas as tabs (each area's full
 # interactive report is embedded in its own iframe, so the areas never collide)
 import html as _html
 
-def _client_teaser(n_areas):
-    return "🌸 Bloom watch — when your almonds will flower this season" if n_areas == 1 \
-        else f"🌸 Bloom watch — when your {n_areas} almond orchards will flower this season"
-
 def build_client_report(company_name, aids):
     aids = [a for a in aids if area_reports.get(a)]                 # only areas that produced a forecast
-    parts = [build_report(a) for a in aids]                         # [(subject, html)] per area (full report)
-    subject = _client_teaser(len(aids))
-    radios = "".join(f'<input class="atabr" type="radio" name="atab" id="atab-{a}" {"checked" if i==0 else ""}>'
+    parts = [build_report(a) for a in aids]                         # [(headline, html)] per area (full report)
+    # the title the grower sees in the Personal Area; with several areas it follows the one that blooms first,
+    # and the report opens on that area's tab so the numbers match
+    lead = min(range(len(aids)), key=lambda i: parts[i][0]["days"] if parts[i][0] else 9999)
+    subject = headline_text(parts[lead][0])
+    radios = "".join(f'<input class="atabr" type="radio" name="atab" id="atab-{a}" {"checked" if i==lead else ""}>'
                      for i, a in enumerate(aids))
     labs = "".join(f'<label class="atab" for="atab-{a}" dir="ltr"><bdi>{_html.escape(AREA_NAME.get(a, f"area {a}"))}</bdi></label>'
                    for a in aids)
     frames = "".join(f'<iframe class="aframe aframe-{a}" srcdoc="{_html.escape(h, quote=True)}"></iframe>'
-                     for (subj, h), a in zip(parts, aids))
+                     for (_, h), a in zip(parts, aids))
     showcss = "".join(f"#atab-{a}:checked~.aframes .aframe-{a}{{display:block}} "
                       f"#atab-{a}:checked~.atabs label[for='atab-{a}']{{background:#0a6b3b;color:#fff;border-color:#0a6b3b}} "
                       for a in aids)
@@ -939,7 +972,7 @@ for c in CLIENTS:
                            "area_ids": aids, "subject": subj, "html": doc})
 print(f"{len(CLIENT_REPORTS)} client report(s) built in {time.time() - _t0:.1f} s")
 for r in CLIENT_REPORTS:
-    print(f"  • {r['company_name']}: {len(r['area_ids'])} area(s), {len(r['html'])/1024:.0f} KB")
+    print(f"  • {r['company_name']}: {r['subject']} · {len(r['area_ids'])} area(s), {len(r['html'])/1024:.0f} KB")
 # Previews are heavy to draw (about 0.4 MB per area, sent to the browser), so the preview_reports widget limits them.
 # The smallest reports are shown; to preview a specific client, pick it in the clients widget.
 for r in sorted(CLIENT_REPORTS, key=lambda r: len(r["html"]))[:PREVIEW_REPORTS]:
