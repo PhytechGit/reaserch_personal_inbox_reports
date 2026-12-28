@@ -17,7 +17,7 @@
 # MAGIC   against satellite bloom before publishing to prod.
 # MAGIC - **Scope:** non-archived areas inside the model's California box with an Almond project, on a company whose
 # MAGIC   `salesforce_account_type = Customer` and `test_account = false`. Areas with no almond data in the last
-# MAGIC   `ACTIVE_DAYS` (365) days are skipped. Pick clients in the `clients` widget, which §3 fills.
+# MAGIC   `ACTIVE_DAYS` (365) days are skipped. Pick clients in the `clients` dropdown (§1).
 # MAGIC - **Recipients (per client):** the client's **growers** (users with role `client`) attached to those areas
 # MAGIC   (tick `send_to_grower`, prod only), plus any `extra_emails`. All must be Phytoweb users (checked in §7).
 # MAGIC
@@ -88,6 +88,75 @@ print(f"send_to_grower={SEND_TO_GROWER}  extra_emails={EXTRA_EMAILS}  exclude={E
 # COMMAND ----------
 
 # MAGIC %md
+# MAGIC ### Choose clients
+# MAGIC Fills the **Clients to send the report to** dropdown at the top of the notebook. Run this cell once, untick `All`, tick the
+# MAGIC clients you want (type to search), then run the rest. With `All` ticked, every client is included.
+
+# COMMAND ----------
+
+def query_pandas(sql):
+    """Spark → plain pandas. Spark Connect (serverless) stores the query's metrics in df.attrs, and pandas deep-copies
+    attrs on almost every operation, which slows the thousands of small operations in §4."""
+    pdf = spark.sql(sql).toPandas()
+    pdf.attrs = {}
+    return pdf
+
+# --- discover California almond CLIENTS (customers only) and their almond areas -------
+def _match(cid, cname, wanted):
+    """Is this company in the list? Numbers match company ids, anything else matches part of the name."""
+    return any(str(cid) == w if w.isdigit() else w.lower() in (cname or "").lower() for w in wanted)
+
+def get_almond_areas(issue=ISSUE, active_days=ACTIVE_DAYS, exclude=EXCLUDE_COMPANIES):
+    """One row per active almond area of a California customer: company_id, company_name, area_id, area_name.
+    The client is the company on the area's latest almond projects. California is the model's own box on the mean plot
+    position (the daily run's rule), because the areas table has no state."""
+    from process.regions import CA_BBOX
+    la0, la1, lo0, lo1 = CA_BBOX
+    start = issue - dt.timedelta(days=active_days)
+    areas = query_pandas(f"""
+WITH calc AS (
+  SELECT pc.area_id, pc.plot_id, pc.company_id, pc.date, v.crop_name
+  FROM {G}.gold_fact_phytechdb_project_calculations pc
+  LEFT JOIN {G}.gold_dim_phytechdb_varieties v ON v.variety_id=pc.variety_id
+  WHERE pc.date BETWEEN DATE('{start}') AND DATE('{issue}')),
+almond AS (
+  SELECT area_id, MAX_BY(company_id, date) AS company_id
+  FROM calc WHERE crop_name='Almond' GROUP BY area_id),
+position AS (
+  SELECT m.area_id, AVG(p.plot_centroid_latitude) AS lat, AVG(p.plot_centroid_longitude) AS lon
+  FROM (SELECT DISTINCT area_id, plot_id FROM calc WHERE area_id IN (SELECT area_id FROM almond)) m
+  JOIN {G}.gold_dim_phytechdb_plots p ON p.plot_id=m.plot_id GROUP BY m.area_id)
+SELECT al.company_id, c.company_name, al.area_id, a.area_name
+FROM almond al
+JOIN position po ON po.area_id=al.area_id
+JOIN {G}.gold_dim_phytechdb_areas a ON a.area_id=al.area_id
+JOIN {G}.gold_dim_unified_companies c ON c.company_id=al.company_id
+WHERE NOT COALESCE(a.area_archived, FALSE) AND c.test_account=false AND c.salesforce_account_type='Customer'
+  AND EXISTS (SELECT 1 FROM {G}.gold_factless_areas_countries ac WHERE ac.area_id=al.area_id AND ac.country_code='US')
+  AND po.lat BETWEEN {la0} AND {la1} AND po.lon BETWEEN {lo0} AND {lo1}
+ORDER BY c.company_name, al.area_id
+""")
+    keep = [not _match(r.company_id, r.company_name, exclude) for r in areas.itertuples()]
+    return areas[pd.Series(keep, index=areas.index, dtype=bool)].reset_index(drop=True)
+
+hier = get_almond_areas()
+assert len(hier), "No active California almond customer areas found (check catalog, issue_date and exclude_companies)."
+_names = dict(zip(hier.company_id, hier.company_name))
+
+# Client picker, filled from the query so new clients appear by themselves and no names are stored in this public repo.
+# The widget returns its choices joined by commas, so a label can't contain one.
+_labels = sorted(f"{(n or 'company').replace(',', ' ').strip()} ({i})" for i, n in _names.items())
+dbutils.widgets.multiselect("clients", "All", ["All"] + _labels, "Clients to send the report to")
+_choice = [x.strip() for x in dbutils.widgets.get("clients").split(",") if x.strip()]
+_picked = {int(m.group(1)) for x in _choice if (m := re.search(r"\((\d+)\)$", x))}
+assert _picked or "All" in _choice, "Choose at least one client (or All) in the 'clients' widget."
+SELECTED_IDS = _picked or set(_names)                       # specific clients win if All is still ticked too
+hier = hier[hier.company_id.isin(SELECTED_IDS)].reset_index(drop=True)
+print(f"clients: {'All' if not _picked else [_names.get(i, i) for i in sorted(_picked)]} ({len(SELECTED_IDS)} of {len(_names)} available)")
+
+# COMMAND ----------
+
+# MAGIC %md
 # MAGIC ## 2 · California model from the git repo + chill-chart curves
 
 # COMMAND ----------
@@ -99,7 +168,6 @@ from almond_bloom.registry import read_version
 from almond_bloom.weather import fill_missing_temps
 from bloom_intensity.cultivar_offsets import CULTIVAR_BLOOM_OFFSETS, offset_days
 from bloom_intensity.varieties import clean_variety, MAIN_CULTIVAR
-from process.regions import CA_BBOX
 
 MODEL         = load_model(region="CA")              # current California model in the repo registry
 MODEL_VERSION = MODEL.version
@@ -117,14 +185,20 @@ BIG_MISS_DAYS = 5                                    # a past season missed by t
 print(f"almond_bloom (git): CA {MODEL_VERSION} · confidence {CONFIDENCE} · status {MODEL_META.get('status')} · "
       f"model error ±{MODEL.residual_sd:.1f} d")
 
-BLOCK_LABEL = "All varieties"                        # areas with no variety recorded get one row, at the block date
+BLOCK_LABEL = "Area average"                         # areas with no variety recorded start with one row, at the block date
+MODEL_VARIETIES = [MAIN_CULTIVAR] + sorted(CULTIVAR_BLOOM_OFFSETS)   # every variety the model has a trial offset for
 DATE_COLS   = ["bloom_50_early", "bloom_50_likely", "bloom_50_late", "bloom_10_likely", "bloom_80_likely"]
 
+def own_varieties(aid):
+    """The varieties recorded on the area (selected when the report opens), or the area average if none is."""
+    return AREA_VARIETIES.get(aid) or [BLOCK_LABEL]
+
 def expand_varieties(fc, names):
-    """The block forecast (one row) as one row per variety on the area, shifted by its UC-trial offset, in bloom order.
-    Whole-day shifts, the same rule as process.light_run.expand_to_cultivars in the daily run."""
+    """The block forecast (one row) as one row per variety, shifted by its UC-trial offset, in bloom order: the area's
+    own `names` plus every other variety the model knows. Whole-day shifts, the same rule as
+    process.light_run.expand_to_cultivars in the daily run."""
     base, rows = fc.iloc[0].to_dict(), []
-    for cv in sorted(names, key=lambda c: (offset_days(c), c)) or [BLOCK_LABEL]:
+    for cv in sorted({*names, *MODEL_VARIETIES}, key=lambda c: (offset_days(c), c)):
         shift = pd.Timedelta(days=int(round(offset_days(cv))))
         rows.append({**base, "cultivar": cv, **{c: (pd.Timestamp(base[c]) + shift).date() for c in DATE_COLS}})
     out = pd.DataFrame(rows)[list(fc.columns)]
@@ -153,68 +227,10 @@ def season_thermal(daily, season):
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## 3 · Discover California almond clients & areas · weather · recipients
+# MAGIC ## 3 · Areas, varieties, weather and recipients of the chosen clients
 
 # COMMAND ----------
 
-def query_pandas(sql):
-    """Spark → plain pandas. Spark Connect (serverless) stores the query's metrics in df.attrs, and pandas deep-copies
-    attrs on almost every operation, which slows the thousands of small operations in §4."""
-    pdf = spark.sql(sql).toPandas()
-    pdf.attrs = {}
-    return pdf
-
-# --- discover California almond CLIENTS (customers only) and their almond areas -------
-def _match(cid, cname, wanted):
-    """Is this company in the list? Numbers match company ids, anything else matches part of the name."""
-    return any(str(cid) == w if w.isdigit() else w.lower() in (cname or "").lower() for w in wanted)
-
-def get_almond_areas(issue=ISSUE, active_days=ACTIVE_DAYS, exclude=EXCLUDE_COMPANIES):
-    """One row per active almond area of a California customer: company_id, company_name, area_id, area_name, varieties.
-    The client is the company on the area's latest almond projects. California is the model's own box on the mean plot
-    position (the daily run's rule), because the areas table has no state."""
-    la0, la1, lo0, lo1 = CA_BBOX
-    start = issue - dt.timedelta(days=active_days)
-    areas = query_pandas(f"""
-WITH calc AS (
-  SELECT pc.area_id, pc.plot_id, pc.company_id, pc.date, v.crop_name, v.variety_name
-  FROM {G}.gold_fact_phytechdb_project_calculations pc
-  LEFT JOIN {G}.gold_dim_phytechdb_varieties v ON v.variety_id=pc.variety_id
-  WHERE pc.date BETWEEN DATE('{start}') AND DATE('{issue}')),
-almond AS (
-  SELECT area_id, MAX_BY(company_id, date) AS company_id, COLLECT_SET(variety_name) AS varieties
-  FROM calc WHERE crop_name='Almond' GROUP BY area_id),
-position AS (
-  SELECT m.area_id, AVG(p.plot_centroid_latitude) AS lat, AVG(p.plot_centroid_longitude) AS lon
-  FROM (SELECT DISTINCT area_id, plot_id FROM calc WHERE area_id IN (SELECT area_id FROM almond)) m
-  JOIN {G}.gold_dim_phytechdb_plots p ON p.plot_id=m.plot_id GROUP BY m.area_id)
-SELECT al.company_id, c.company_name, al.area_id, a.area_name, al.varieties
-FROM almond al
-JOIN position po ON po.area_id=al.area_id
-JOIN {G}.gold_dim_phytechdb_areas a ON a.area_id=al.area_id
-JOIN {G}.gold_dim_unified_companies c ON c.company_id=al.company_id
-WHERE NOT COALESCE(a.area_archived, FALSE) AND c.test_account=false AND c.salesforce_account_type='Customer'
-  AND EXISTS (SELECT 1 FROM {G}.gold_factless_areas_countries ac WHERE ac.area_id=al.area_id AND ac.country_code='US')
-  AND po.lat BETWEEN {la0} AND {la1} AND po.lon BETWEEN {lo0} AND {lo1}
-ORDER BY c.company_name, al.area_id
-""")
-    keep = [not _match(r.company_id, r.company_name, exclude) for r in areas.itertuples()]
-    return areas[pd.Series(keep, index=areas.index, dtype=bool)].reset_index(drop=True)
-
-hier = get_almond_areas()
-assert len(hier), "No active California almond customer areas found (check catalog, issue_date and exclude_companies)."
-_names = dict(zip(hier.company_id, hier.company_name))
-
-# Client picker, filled from the query so new clients appear by themselves and no names are stored in this public repo.
-# The widget returns its choices joined by commas, so a label can't contain one.
-_labels = sorted(f"{(n or 'company').replace(',', ' ').strip()} ({i})" for i, n in _names.items())
-dbutils.widgets.multiselect("clients", "All", ["All"] + _labels, "Clients to receive the report")
-_choice = [x.strip() for x in dbutils.widgets.get("clients").split(",") if x.strip()]
-_picked = {int(m.group(1)) for x in _choice if (m := re.search(r"\((\d+)\)$", x))}
-assert _picked or "All" in _choice, "Choose at least one client (or All) in the 'clients' widget."
-SELECTED_IDS = _picked or set(_names)                       # specific clients win if All is still ticked too
-hier = hier[hier.company_id.isin(SELECTED_IDS)].reset_index(drop=True)
-AREA_VARIETIES = {int(r.area_id): sorted({v for v in map(clean_variety, r.varieties) if v}) for r in hier.itertuples()}
 
 CLIENTS = [{"company_id": int(cid), "company_name": g.company_name.iloc[0],
             "area_ids": sorted(int(a) for a in g.area_id.unique())}
@@ -228,6 +244,18 @@ assert ALL_AREA_IDS, "No California almond areas found for the selected clients 
 print(f"{len(CLIENTS)} California almond client(s), {len(ALL_AREA_IDS)} almond area(s)")
 
 ids_sql = ",".join(str(a) for a in ALL_AREA_IDS)
+
+# Varieties recorded on each area: every almond project ever set up on its current plots, not only those with recent data.
+# Phytech records the variety of the monitored trees, so an orchard's pollinizers are often missing. The report therefore
+# also offers all the other varieties the model has an offset for, unticked (§5).
+_var = query_pandas(f"""
+  SELECT DISTINCT pl.area_id, v.variety_name
+  FROM {CATALOG}.silver.silver_phytechdb_projects p
+  JOIN {CATALOG}.silver.silver_phytechdb_plots pl ON pl.id=p.plot_id
+  JOIN {G}.gold_dim_phytechdb_varieties v ON v.variety_id=p.crop_id
+  WHERE v.crop_name='Almond' AND pl.area_id IN ({ids_sql}) AND COALESCE(pl.plot_status, '')<>'archived'
+""")
+AREA_VARIETIES = {aid: sorted({c for v in _var[_var.area_id == aid].variety_name if (c := clean_variety(v))}) for aid in ALL_AREA_IDS}
 end_date = (ISSUE + dt.timedelta(days=16)).isoformat()
 temps = query_pandas(f"""
     SELECT area_id, date, temp_min AS tn, temp_max AS tx,
@@ -279,7 +307,7 @@ def forecast_area(aid, at):
     for season in seasons:
         try:
             block = forecast_bloom(aid, season, ISSUE, temps=at, varieties=["block"], model=MODEL, harmonise_stations=False)
-            fc, ov = expand_varieties(block, AREA_VARIETIES.get(aid, []))
+            fc, ov = expand_varieties(block, own_varieties(aid))
             reports[season] = {"area_id": aid, "area_name": AREA_NAME.get(aid, f"area {aid}"), "fc": fc, "ov": ov}
         except Exception as e:
             errs.append({"season": season, "area_id": aid, "error": str(e)})
@@ -330,7 +358,7 @@ def _lab(x): return _d(x).strftime("%b %-d")
 def _slug(cv): return "v" + re.sub(r"[^a-z0-9]", "", cv.lower())
 # the most planted varieties come first, so they never share a colour
 _COMMON = ["Nonpareil", "Monterey", "Independence", "Butte", "Aldrich", "Shasta", "Wood Colony", "Carmel", "Fritz", "Sonora", "Padre", "Price"]
-_ALLCV = list(dict.fromkeys(_COMMON + sorted(CULTIVAR_BLOOM_OFFSETS) + sorted({v for vs in AREA_VARIETIES.values() for v in vs})))
+_ALLCV = list(dict.fromkeys(_COMMON + MODEL_VARIETIES + sorted({v for vs in AREA_VARIETIES.values() for v in vs})))
 CV_COLOR = {cv: PALETTE[i % len(PALETTE)] for i, cv in enumerate(_ALLCV)}
 CV_COLOR[BLOCK_LABEL] = "#0a8f5c"
 
@@ -357,21 +385,61 @@ def _season_th(aid, s):
         except Exception: _TH[k] = None
     return _TH[k]
 
+MIN_WINTER_CP = 25     # chill portions by 15 March; real almond winters give 40-90, so less means faulty temperatures
+
 def chill_at_bloom(aid, mks):
-    """Per variety and chill model: mean chill accumulated by the variety's estimated 50% bloom over the past seasons.
-    A description of past seasons, not a chill requirement (the California model has none per variety)."""
+    """Per variety and chill model: mean chill accumulated by the variety's 50% bloom over the past winters. A winter with
+    no bloom estimate of its own (the area's first) is read at this season's forecast date. Winters with faulty
+    temperatures are left out. A description of past winters, not a chill requirement (the California model has none)."""
     seasons = []                                           # (thermal series, {cultivar: 50%-bloom doy}), read once per season
-    for s in sorted(area_reports[aid]):
-        th = _season_th(aid, s) if s != CURRENT_SEASON else None
-        if th is None or not len(th["doy"]): continue
-        fc = area_reports[aid][s]["fc"]
-        seasons.append((th, {cv: (_d(b) - dt.date(s, 1, 1)).days + 1 for cv, b in zip(fc.cultivar, fc.bloom_50_likely)}))
+    doys = lambda s: {cv: (_d(b) - dt.date(s, 1, 1)).days + 1 for cv, b in
+                      zip(area_reports[aid][s]["fc"].cultivar, area_reports[aid][s]["fc"].bloom_50_likely)}
+    for s in range(CURRENT_SEASON - 7, CURRENT_SEASON):
+        th = _season_th(aid, s)
+        if th is None or not len(th["doy"]) or th["doy"][0] > -55 or th["doy"][-1] < 60: continue    # not a full winter
+        if th["cp"][-1] < MIN_WINTER_CP: continue
+        seasons.append((th, doys(s if s in area_reports[aid] else CURRENT_SEASON)))
     CB = {mk: {} for mk in mks}
     for cv in area_reports[aid][CURRENT_SEASON]["fc"].cultivar:
         for mk in mks:
             vals = [float(th[mk][min(int(np.searchsorted(th["doy"], b[cv])), len(th[mk]) - 1)]) for th, b in seasons if cv in b]
             CB[mk][cv] = float(np.mean(vals)) if vals else None
     return CB
+
+# ---- report title: "X days to bloom and Y chill units to gain" ----
+def bloom_headline(aid, CB):
+    """What the title counts down to: the first of the area's own varieties to reach 50% bloom this season, and the chill
+    portions still to gain before the chill that variety usually has by bloom (mean of past seasons, chill_at_bloom).
+    `gain` is None if the chill can't be compared."""
+    own = [r for r in area_reports[aid][CURRENT_SEASON]["fc"].itertuples() if r.cultivar in own_varieties(aid)]
+    first = min(own, key=lambda r: (_d(r.bloom_50_likely), r.cultivar))
+    h = {"cultivar": first.cultivar, "n": len(own), "bloom": _d(first.bloom_50_likely),
+         "days": (_d(first.bloom_50_likely) - ISSUE).days, "over": ISSUE > max(_d(r.bloom_80_likely) for r in own),
+         "need": CB.get("cp", {}).get(first.cultivar), "have": None, "gain": None}
+    th, issue_doy = _season_th(aid, CURRENT_SEASON), (ISSUE - dt.date(CURRENT_SEASON, 1, 1)).days + 1
+    if th is not None and h["need"] is not None:
+        i = int(np.searchsorted(th["doy"], issue_doy, side="right")) - 1      # last day up to the issue date
+        if i >= 0 and issue_doy - th["doy"][i] <= 3:                          # older chill would overstate what is missing
+            h["have"] = float(th["cp"][i])
+            h["gain"] = max(0, int(np.ceil(h["need"] - h["have"])))
+    return h
+
+def headline_text(h):
+    if h["over"]: return "Almond bloom is over for this season"
+    if h["days"] <= 0: return "Your almonds are in bloom"
+    days = f"{h['days']} day{'' if h['days'] == 1 else 's'} to bloom"
+    if h["gain"] is None: return days
+    if h["gain"] == 0: return f"{days}, usual chill reached"
+    return f"{days} and {h['gain']} chill unit{'' if h['gain'] == 1 else 's'} to gain"
+
+def headline_note(h):
+    """One line saying which variety and numbers the title uses."""
+    who = ("this area" if h["cultivar"] == BLOCK_LABEL else h["cultivar"] if h["n"] == 1
+           else f"the first variety, {h['cultivar']}")
+    note = f"Counted to 50% bloom of {who} (about {_lab(h['bloom'])})"
+    if h["have"] is not None:
+        note += f". Chill so far: {h['have']:.1f} chill portions (CP); usual by bloom: {h['need']:.1f}"
+    return f"{note}, as of {_lab(ISSUE)}."
 
 # ---- chill accumulation chart: all seasons overlaid; the selected season bold, the rest shaded ----
 CHILL_WINDOW = (-60, 74)                                                 # 1 Nov → 15 Mar
@@ -381,16 +449,21 @@ def _smooth(px):
     """Catmull-Rom → cubic-bézier path through pixel points (smooth, like the soft shapes below)."""
     if len(px) < 3:
         return "M" + " L".join(f"{x:.1f} {y:.1f}" for x, y in px)
-    d = [f"M{px[0][0]:.1f} {px[0][1]:.1f}"]
+    # Relative segments ("c"), measured from the rounded point before, in tenths: much shorter than absolute coordinates.
+    T = lambda v: int(round(v * 10))
+    N = lambda t: f"{t / 10:g}"
+    x, y = T(px[0][0]), T(px[0][1])
+    d = [f"M{N(x)} {N(y)}"]
     n = len(px)
     for i in range(n - 1):
         p0 = px[i - 1] if i > 0 else px[0]
         p1, p2 = px[i], px[i + 1]
         p3 = px[i + 2] if i + 2 < n else p2
-        c1x, c1y = p1[0] + (p2[0] - p0[0]) / 6.0, p1[1] + (p2[1] - p0[1]) / 6.0
-        c2x, c2y = p2[0] - (p3[0] - p1[0]) / 6.0, p2[1] - (p3[1] - p1[1]) / 6.0
-        d.append(f"C{c1x:.1f} {c1y:.1f} {c2x:.1f} {c2y:.1f} {p2[0]:.1f} {p2[1]:.1f}")
-    return " ".join(d)
+        c1 = p1[0] + (p2[0] - p0[0]) / 6.0, p1[1] + (p2[1] - p0[1]) / 6.0
+        c2 = p2[0] - (p3[0] - p1[0]) / 6.0, p2[1] - (p3[1] - p1[1]) / 6.0
+        d.append("c" + " ".join(f"{N(T(q[0]) - x)} {N(T(q[1]) - y)}" for q in (c1, c2, p2)))
+        x, y = T(p2[0]), T(p2[1])
+    return "".join(d)
 
 def bee_glyph(cx, cy, s=1.0):
     # small bee illustration (body + stripes + wings + head), centred on (cx, cy); head points right
@@ -501,12 +574,10 @@ def bloom_timeline(fc, ov, prev=None, prev_year=None):
     rows = sorted(rows, key=lambda r: _ok.get(r.cultivar, 99))
     idx = {r.cultivar: i for i, r in enumerate(rows)}
     ovset = {i: set() for i in range(len(rows))}
-    ovdays = {i: [] for i in range(len(rows))}            # i -> [(partner cultivar, days), ...]
     for o in (ov.itertuples() if len(ov) else []):
         if o.variety_a in idx and o.variety_b in idx and int(o.overlap_days) > 0:
-            a, b, dd = idx[o.variety_a], idx[o.variety_b], int(o.overlap_days)
+            a, b = idx[o.variety_a], idx[o.variety_b]
             ovset[a].add(b); ovset[b].add(a)
-            ovdays[a].append((o.variety_b, dd)); ovdays[b].append((o.variety_a, dd))
     lo = min(_d(r.bloom_50_early) for r in rows) - dt.timedelta(days=2)
     hi = max(_d(r.bloom_50_late) for r in rows) + dt.timedelta(days=2)
     span = max(1, (hi - lo).days)
@@ -515,18 +586,12 @@ def bloom_timeline(fc, ov, prev=None, prev_year=None):
     while t <= hi:
         if (t - lo).days % 7 == 0: ticks.append(f'<span style="left:{P(t):.2f}%">{_lab(t)}</span>')
         t += dt.timedelta(days=1)
-    allrow = ov[ov.variety_a == "ALL"] if len(ov) else ov
-    band = ""
-    if len(allrow) and int(allrow.overlap_days.iloc[0]) > 0:
-        a = allrow.iloc[0]; L = P(a.overlap_start); Wd = P(_d(a.overlap_end) + dt.timedelta(days=1)) - L
-        band = f'<div class="ovb" style="left:{L:.2f}%;width:{Wd:.2f}%"></div>'
     rws = []
     for i, r in enumerate(rows):
-        c = CV_COLOR[r.cultivar]; sl = _slug(r.cultivar)
+        sl = _slug(r.cultivar)
         rl, rr = P(r.bloom_50_early), P(r.bloom_50_late)
         bl, br = P(r.bloom_10_likely), P(r.bloom_80_likely)
         xd = P(r.bloom_50_likely); wlen = (_d(r.bloom_80_likely) - _d(r.bloom_10_likely)).days + 1
-        ovd = ";".join(f"{n}:{dd}" for n, dd in sorted(ovdays[i], key=lambda z: -z[1]))
         pv = prev.get(r.cultivar)                                        # change vs last year: shift within the season (day-of-year), not absolute days
         if pv is not None:
             tc, pc = _d(r.bloom_50_likely), _d(pv)
@@ -536,16 +601,17 @@ def bloom_timeline(fc, ov, prev=None, prev_year=None):
         else:
             yoy = f"no {prev_year} data" if prev_year else "no prior season"
         rws.append(
-            f'<div class="vrow {sl}" data-i="{i}" data-nm="{r.cultivar}" data-ov="{",".join(str(j) for j in sorted(ovset[i]))}" data-ovd="{ovd}">'
-            f'<span class="vn"><i style="background:{c}"></i>{r.cultivar}</span>'
+            f'<div class="vrow {sl}" data-i="{i}" data-ov="{",".join(str(j) for j in sorted(ovset[i]))}">'
+            f'<span class="vn"><i></i>{r.cultivar}</span>'
             f'<div class="track">'
-            f'<div class="rng" style="left:{rl:.2f}%;width:{rr-rl:.2f}%;background:{c}"></div>'
-            f'<div class="bar" style="left:{bl:.2f}%;width:{max(br-bl,0.6):.2f}%;background:{c}"></div>'
-            f'<div class="dot" style="left:{xd:.2f}%;background:{c}"></div>'
+            f'<div class="rng" style="left:{rl:.2f}%;width:{rr-rl:.2f}%"></div>'
+            f'<div class="bar" style="left:{bl:.2f}%;width:{max(br-bl,0.6):.2f}%"></div>'
+            f'<div class="dot" style="left:{xd:.2f}%"></div>'
             f'<div class="d50" style="left:{xd:.2f}%">{_lab(r.bloom_50_likely)}</div>'
             f'<span class="vtip">{r.cultivar} · {yoy} · bloom {wlen} d (10–80% window)</span>'
             f'</div></div>')
-    return (f'<div class="tl"><div class="tlband">{band}</div>'
+    return (f'<div class="tl" data-s="{prev_year + 1}" data-lo="{(lo - dt.date(prev_year + 1, 1, 1)).days + 1}" data-span="{span}">'
+            f'<div class="tlband"><div class="ovb" title="All selected varieties in bloom"></div></div>'
             f'<div class="tlax"><span></span><div class="axt">{"".join(ticks)}</div></div>{"".join(rws)}</div>')
 
 BEE_MINI_SVG = ('<svg viewBox="-11 -9 23 18" aria-hidden="true">'
@@ -587,7 +653,7 @@ def card(rep, season, prev=None, shown=None):
     _ok = {cv: i for i, cv in enumerate(order_cultivars([r.cultivar for r in trows]))}   # bloom order
     trows = sorted(trows, key=lambda r: _ok.get(r.cultivar, 99))
     tbl = "".join(
-        f'<tr class="{_slug(r.cultivar)}"><td><span class="c" style="background:{CV_COLOR[r.cultivar]}"></span>{r.cultivar}</td>'
+        f'<tr class="{_slug(r.cultivar)}"><td><span class="c"></span>{r.cultivar}</td>'
         f'<td class="p">{_lab(r.bloom_50_likely)}</td>'
         f'<td>{_lab(r.bloom_50_early)} – {_lab(r.bloom_50_late)}</td>'
         f'<td>{_lab(r.bloom_10_likely)} – {_lab(r.bloom_80_likely)}</td></tr>'
@@ -634,6 +700,8 @@ table{font-size:15px}th,td{padding:6px 5px}th{font-size:12px}td .c{margin-right:
 #vw-chill:checked~.panels{display:none}
 #vw-chill:checked~.viewtabs label[for="vw-chill"]{background:#1a1a1a;color:#fff}
 #vw-bloom:checked~.viewtabs label[for="vw-bloom"]{background:#1a1a1a;color:#fff}
+.vmore summary{cursor:pointer;list-style:none;padding:4px 11px;border-radius:16px;border:1px dashed #b9bec4;font-size:15px;font-weight:600;color:#555}.vmore summary::-webkit-details-marker{display:none}
+.vmore[open]{flex-basis:100%}.vmore[open] summary{display:inline-block;margin-bottom:8px}.vmlist{display:flex;flex-wrap:wrap;gap:7px}.vmore .vchip{text-decoration:none!important}
 .vchips{display:flex;flex-wrap:wrap;gap:7px;margin:4px 0 14px}.vchip{cursor:pointer;display:flex;align-items:center;gap:6px;padding:4px 11px;border-radius:16px;background:#eef0f2;font-size:15px;font-weight:600;color:#444;user-select:none}.vchip i{width:8px;height:8px;border-radius:50%}
 .tabs{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 16px}.tab{cursor:pointer;padding:6px 15px;border-radius:18px;background:#eceef0;color:#555;font-size:16px;font-weight:600}
 .panel{display:block}.seasontab:checked~.panels .panel{display:none}
@@ -662,6 +730,7 @@ table{font-size:15px}th,td{padding:6px 5px}th{font-size:12px}td .c{margin-right:
 .chips{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0 10px}.chip{font-size:15.5px;color:#555;background:#f5f5f7;border-radius:8px;padding:5px 12px}.chip b{color:#1a1a1a}.chip.ov{background:rgba(224,150,42,.13);color:#6e4a0c}
 .tl{position:relative;margin:10px 0 4px}.tlband{position:absolute;left:110px;right:0;top:20px;bottom:4px;pointer-events:none}.tlband .ovb{position:absolute;top:0;bottom:0;background:rgba(224,150,42,.10);border-left:1px dashed rgba(224,150,42,.55);border-right:1px dashed rgba(224,150,42,.55)}
 .tlax{display:grid;grid-template-columns:110px 1fr;height:18px}.tlax .axt{position:relative}.tlax .axt span{position:absolute;transform:translateX(-50%);font-size:13px;color:#8a8a8e;white-space:nowrap}
+.vrow .vn i,.track .rng,.track .bar,.track .dot,td .c{background:var(--c)}
 .vrow{position:relative;display:grid;grid-template-columns:110px 1fr;align-items:center;height:34px;transition:opacity .12s}.vrow.dim{opacity:.16}
 .vtip{display:none;position:absolute;left:112px;bottom:76%;z-index:9;background:#1a1a1a;color:#fff;font-size:13px;font-weight:500;padding:5px 9px;border-radius:7px;white-space:normal;max-width:min(300px,calc(100vw - 96px));line-height:1.4;box-shadow:0 4px 14px rgba(0,0,0,.18);pointer-events:none}
 .vrow:hover .vtip{display:block}
@@ -680,15 +749,11 @@ td{padding:8px;border-bottom:1px solid #f0f0f1;text-align:right;color:#555}td:fi
 .foot{color:#9a9aa0;font-size:14px;margin-top:10px;line-height:1.6}"""
 JS = """<script>(function(){document.querySelectorAll('.tl').forEach(function(tl){
 var rows=[].slice.call(tl.querySelectorAll('.vrow'));
-var card=tl.closest('.card');var chip=card?card.querySelector('.ovtxt'):null;
 rows.forEach(function(row){
 var ov=(row.getAttribute('data-ov')||'').split(',').filter(Boolean).map(Number);
 row.addEventListener('mouseenter',function(){rows.forEach(function(r){var i=+r.getAttribute('data-i');
-r.classList.remove('hl','dim');if(r===row)return;if(ov.indexOf(i)>=0)r.classList.add('hl');else r.classList.add('dim');});
-if(chip){var nm=row.getAttribute('data-nm');var ovd=row.getAttribute('data-ovd')||'';
-chip.textContent=ovd?(nm+' overlaps '+ovd.split(';').map(function(x){var q=x.split(':');return q[0]+' ('+q[1]+' d)';}).join(', ')):(nm+' · no overlap');}});
-row.addEventListener('mouseleave',function(){rows.forEach(function(r){r.classList.remove('hl','dim');});
-if(chip)chip.textContent=chip.getAttribute('data-def');});});});})();
+r.classList.remove('hl','dim');if(r===row)return;if(ov.indexOf(i)>=0)r.classList.add('hl');else r.classList.add('dim');});});
+row.addEventListener('mouseleave',function(){rows.forEach(function(r){r.classList.remove('hl','dim');});});});});})();
 (function(){var tip=document.createElement('div');tip.className='ptip';document.body.appendChild(tip);
 function move(e){tip.style.left=Math.min(e.clientX+14,innerWidth-tip.offsetWidth-8)+'px';tip.style.top=(e.clientY+16)+'px';}
 function pt(e){return e.target&&e.target.matches&&e.target.matches('circle.pt[data-tip]')?e.target:null;}
@@ -726,7 +791,12 @@ function band(svg,b){var bd=svg.querySelector(".beeband"),st=svg.querySelector("
  var g=svg.querySelector(".beegly");if(g)g.setAttribute("transform","translate("+xi+","+(+svg.dataset.gy||269)+") scale(1)");
  var t=svg.querySelector(".beelab");if(t){t.setAttribute("x",Math.min(Math.max((xi+xo)/2,170),702).toFixed(1));
   t.textContent="Bee hives — in "+lab(CS,b.i)+" \u00b7 out "+lab(CS,b.o);}}
+function shared(tl,sl){   // window when every ticked variety is in its 10-80% bloom
+ var data=(typeof BLOOM!=="undefined"&&BLOOM[tl.dataset.s])||{},a=-1e9,b=1e9,n=0,el=tl.querySelector(".ovb"),lo=+tl.dataset.lo,sp=+tl.dataset.span;
+ Object.keys(data).forEach(function(k){if(sl[k]){n++;a=Math.max(a,data[k][0]);b=Math.min(b,data[k][2]);}});
+ el.style.display=(n>1&&b>=a)?"":"none";el.style.left=(a-lo)/sp*100+"%";el.style.width=(b-a+1)/sp*100+"%";}
 function upd(){var sl=sel();
+ document.querySelectorAll(".tl").forEach(function(tl){shared(tl,sl);});
  document.querySelectorAll(".bee[data-bseason]").forEach(function(card){
   var s=+card.getAttribute("data-bseason"),b=bee(s,sl);
   var ei=card.querySelector(".beein"),ep=card.querySelector(".beepeak"),eo=card.querySelector(".beeout"),ed=card.querySelector(".beedays");
@@ -752,7 +822,7 @@ HERO_B64 = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAYEBAUEBAYFBQUGBgYHCQ4JCQgICRINDQoO
 
 import html as _html
 
-def build_report(aid):
+def build_report(aid, show_title=True):
     """One self-contained HTML report for a single area: a chill-accumulation chart (all seasons overlaid,
     the selected season bold, chill-model toggle) + per-season bloom timeline; viewer toggles varieties and season."""
     tabs = sorted(area_reports[aid])              # ascending → same left-to-right direction as the date axis
@@ -761,9 +831,12 @@ def build_report(aid):
     CULTIVARS = order_cultivars(area_reports[aid][newest]["fc"].cultivar)
     cms = CHILL_MODELS
     CR = chill_at_bloom(aid, [mk for mk, _ in cms])
-    default_shown = set(CULTIVARS)
+    default_shown = set(own_varieties(aid))       # ticked when the report opens; the rest are under "Add other varieties"
     checks = "".join(f'<input class="vck" type="checkbox" id="vck-{_slug(c)}" {"checked" if c in default_shown else ""}>' for c in CULTIVARS)
-    chips = "".join(f'<label class="vchip" for="vck-{_slug(c)}"><i style="background:{CV_COLOR[c]}"></i>{c}</label>' for c in CULTIVARS)
+    def _chip(c): return f'<label class="vchip" for="vck-{_slug(c)}"><i style="background:{CV_COLOR[c]}"></i>{c}</label>'
+    chips = ("".join(_chip(c) for c in CULTIVARS if c in default_shown)
+             + '<details class="vmore"><summary>+ Add other varieties</summary><div class="vmlist">'
+             + "".join(_chip(c) for c in CULTIVARS if c not in default_shown) + "</div></details>")
     cmradios = "".join(f'<input class="cm" type="radio" name="cmodel" id="cm-{mk}" {"checked" if mk == "cp" else ""}>' for mk, _ in cms)
     cmlabels = "".join(f'<label class="cmt" for="cm-{mk}">{nm}</label>' for mk, nm in cms)
     def info_chip(mk):
@@ -794,7 +867,8 @@ def build_report(aid):
                  for r in area_reports[aid][s]["fc"].itertuples()} for s in tabs}
     beejs = "<script>var BLOOM=" + _json.dumps(BLOOM) + ",CS=" + str(CURRENT_SEASON) + ";</script>" + BEE_JS
     unlisted = [c for c in CULTIVARS if c not in CULTIVAR_BLOOM_OFFSETS and c not in (MAIN_CULTIVAR, BLOCK_LABEL)]
-    foot = ("Toggle varieties with the chips; hover one to highlight the varieties its bloom overlaps. "
+    foot = ("The varieties shown are those recorded for this area in Phytech; add others with \"Add other varieties\". "
+            "Hover one to highlight the varieties its bloom overlaps; the shaded strip is when all selected varieties are in bloom. "
             "Dates are the likely 50%-bloom day; the light band is the 10–90% range and the solid bar the likely 10–80% bloom window. "
             "Season tabs: the current season as of the issue date; earlier seasons are the model run on that season's full weather. "
             "The model gives one date per area. Each variety is that date plus its usual lead or lag in University of California "
@@ -803,8 +877,8 @@ def build_report(aid):
             f"Weather: Phytech daily area climate. Model {MODEL_VERSION}, fitted to satellite-observed bloom.")
     if unlisted:
         foot += f" No trial data for {_html.escape(', '.join(unlisted))}: shown at the area's date."
-    if CULTIVARS == [BLOCK_LABEL]:
-        foot += " No varieties are recorded for this area in Phytech, so one date is shown."
+    if BLOCK_LABEL in CULTIVARS:
+        foot += " No varieties are recorded for this area in Phytech, so the report opens on the area average."
     tabcss = "".join(f'#r{s}:checked~.panels #p{s}{{display:block}} #r{s}:checked~.tabs label[for="r{s}"]{{background:#1a1a1a;color:#fff}} ' for s in tabs)
     others_report = [s for s in tabs if s != CURRENT_SEASON]            # earlier seasons, togglable into the chill comparison
     scmpchecks = "".join(f'<input class="scmp" type="checkbox" id="scmp-{s}" checked>' for s in others_report)
@@ -815,7 +889,7 @@ def build_report(aid):
     cmcss = "".join(f'#cm-{mk}:checked~.csec .cmtabs label[for="cm-{mk}"]{{background:#1a1a1a;color:#fff}} '
                     f'#cm-{mk}:checked~.csec .cmi-{mk}{{display:inline-block}} '
                     f'#cm-{mk}:checked~.csec .cm-{mk}{{display:block}} ' for mk, _ in cms)
-    varcss = "".join(f'#vck-{_slug(c)}:not(:checked)~.panels .{_slug(c)}{{display:none}} '
+    varcss = "".join(f'.{_slug(c)}{{--c:{CV_COLOR[c]}}}#vck-{_slug(c)}:not(:checked)~.panels .{_slug(c)}{{display:none}} '
                      f'#vck-{_slug(c)}:not(:checked)~.csec .{_slug(c)}{{display:none}} '
                      f'#vck-{_slug(c)}:not(:checked)~.vchips label[for="vck-{_slug(c)}"]{{opacity:.4;text-decoration:line-through}} ' for c in CULTIVARS)
     css = CSS_STATIC + tabcss + scmpcss + cmcss + varcss
@@ -831,10 +905,13 @@ def build_report(aid):
                    f'<span class="cl"><i class="dash" style="border-color:{CHILL_PURPLE}"></i>current-season forecast</span>'
                    f'<span class="cl"><i class="dot" style="background:#8a8a8e"></i>variety · bloom date and usual chill by bloom</span>'
                    f'<span class="cl"><i class="band" style="background:#f2b705"></i>bee / pollination window</span></div></div>')) if charts else ""
+    head = bloom_headline(aid, CR)
+    title = f"<h1>{headline_text(head)}</h1>" if show_title else ""      # with one area, the page header already says it
     html = f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>Almond bloom forecast · {name}</title>
 <link href="https://fonts.googleapis.com/css2?family=Source+Sans+3:wght@400;600;700&display=swap" rel="stylesheet">
 <style>{css}</style></head><body><div class="wrap">
+{title}<div class="sub">{headline_note(head)}</div>
 <div class="canote"><b>Early version of the California model.</b> Use these dates as a guide and check bloom in the field, especially before setting hive dates. The likely date can move by a week or more as the season's weather comes in.</div>
 {checks}{cmradios}{radios}{viewradios}{scmpchecks}
 {viewtabs}
@@ -844,24 +921,27 @@ def build_report(aid):
 <div class="panels">{panels}</div>
 <div class="foot">{foot}</div>
 </div>{JS}{beejs}{SIZE_JS}</body></html>"""
-    return html
+    return head, html
 
 # one report PER CLIENT, aggregating the client's almond areas as tabs (each area's full
 # interactive report is embedded in its own iframe, so the areas never collide)
-def _client_teaser(n_areas):
-    return "🌸 Bloom watch — when your almonds will flower this season" if n_areas == 1 \
-        else f"🌸 Bloom watch — when your {n_areas} almond orchards will flower this season"
+def _attr(h):
+    """HTML as a single-quoted attribute: the pages are full of double quotes, so escaping only & and ' keeps them small."""
+    return "'" + h.replace("&", "&amp;").replace("'", "&#39;") + "'"
 
 def build_client_report(company_name, aids):
     aids = [a for a in aids if area_reports.get(a)]                 # only areas that produced a forecast
-    parts = [build_report(a) for a in aids]                         # one HTML page per area
-    subject = _client_teaser(len(aids))
-    radios = "".join(f'<input class="atabr" type="radio" name="atab" id="atab-{a}" {"checked" if i==0 else ""}>'
+    parts = [build_report(a, show_title=len(aids) > 1) for a in aids]   # [(headline, HTML page)] per area
+    # The title the grower sees in the Personal Area. With several areas it follows the one that blooms first, and the
+    # report opens on that area so the numbers match.
+    lead = min(range(len(aids)), key=lambda i: parts[i][0]["days"])
+    subject = headline_text(parts[lead][0])
+    radios = "".join(f'<input class="atabr" type="radio" name="atab" id="atab-{a}" {"checked" if i==lead else ""}>'
                      for i, a in enumerate(aids))
     labs = "".join(f'<label class="atab" for="atab-{a}" dir="ltr"><bdi>{_html.escape(AREA_NAME.get(a, f"area {a}"))}</bdi></label>'
                    for a in aids)
-    frames = "".join(f'<iframe class="aframe aframe-{a}" srcdoc="{_html.escape(h, quote=True)}"></iframe>'
-                     for h, a in zip(parts, aids))
+    frames = "".join(f'<iframe class="aframe aframe-{a}" srcdoc={_attr(h)}></iframe>'
+                     for (_, h), a in zip(parts, aids))
     showcss = "".join(f"#atab-{a}:checked~.aframes .aframe-{a}{{display:block}} "
                       f"#atab-{a}:checked~.atabs label[for='atab-{a}']{{background:#0a6b3b;color:#fff;border-color:#0a6b3b}} "
                       for a in aids)
@@ -879,9 +959,11 @@ def build_client_report(company_name, aids):
            ".aframes{padding:0}.aframe{display:none;width:100%;border:0;background:#fff;min-height:480px}"
            f"{showcss}"
            "@media(max-width:600px){.chead{flex-wrap:wrap;gap:8px;padding:12px 14px}.chead h1{font-size:17px}.hero{height:120px}}")
+    lead_name = _html.escape(AREA_NAME.get(aids[lead], f"area {aids[lead]}"))
+    first = f"First to bloom: <bdi>{lead_name}</bdi><br>" if n > 1 else ""
     logo = f'<img src="data:image/png;base64,{LOGO_B64}" alt="Phytech">'
-    head = (f'<div class="chead">{logo}<div><h1 dir="ltr"><bdi>Almond bloom forecast · {_html.escape(company_name)}</bdi></h1>'
-            f'<div class="meta">{n} {areaword} · as of {_lab(ISSUE)}, {ISSUE.year}</div></div></div>'
+    head = (f'<div class="chead">{logo}<div><h1>{subject}</h1>'
+            f'<div class="meta" dir="ltr">{first}Almond bloom forecast · <bdi>{_html.escape(company_name)}</bdi> · {n} {areaword} · as of {_lab(ISSUE)}, {ISSUE.year}</div></div></div>'
             f'<img class="hero" src="data:image/jpeg;base64,{HERO_B64}" alt="Almond blossom">')
     # each frame is as tall as the area report inside it says it is (SIZE_JS)
     resize = ("<script>window.addEventListener('message',function(e){"
@@ -911,7 +993,7 @@ for r in CLIENT_REPORTS:
         print(f"⚠ {r['company_name']}: {r['mb']:.1f} MB (body + attachment), may exceed the {MAX_MB} MB limit; check its dry run in §7")
 print(f"{len(CLIENT_REPORTS)} client report(s) built in {time.time() - _t0:.1f} s")
 for r in CLIENT_REPORTS:
-    print(f"  • {r['company_name']}: {len(r['area_ids'])} area(s), {len(r['html'])/1024:.0f} KB")
+    print(f"  • {r['company_name']}: {r['subject']} · {len(r['area_ids'])} area(s), {len(r['html'])/1024:.0f} KB")
 # Previews are heavy to draw (sent to the browser), so the preview_reports widget limits them.
 # The smallest reports are shown; to preview a specific client, pick it in the clients widget.
 for r in sorted(CLIENT_REPORTS, key=lambda r: len(r["html"]))[:PREVIEW_REPORTS]:
