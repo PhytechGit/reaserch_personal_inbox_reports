@@ -5,18 +5,19 @@ Databricks notebook that builds **one almond-bloom forecast report per Israeli c
 (publish-customer-report skill, Route A).
 
 ## What it does
-- **§0 Model from git** — the model repo
-  [`PhytechGit/almond_bloom_forecast`](https://github.com/PhytechGit/almond_bloom_forecast)
-  is a **private** repo, so §0 installs it at runtime with
-  `%pip install --no-deps "git+https://${GITHUB_PAT}@github.com/PhytechGit/almond_bloom_forecast.git@develop"`
-  (`--no-deps`: the model needs only numpy/pandas, already on the cluster — this avoids a conflict with
-  Databricks' injected `immutable-package-constraints.txt`).
-  `GITHUB_PAT` comes from a Databricks secret via a cluster/Job env var
-  (`GITHUB_PAT={{secrets/github/pat}}`), so the notebook runs unattended (interactive and as a Job)
-  with the token redacted from logs and never written in the notebook. The report tracks the released
-  IL bloom model (`v20261128`) rather than a vendored copy — pin `@develop` to a tag/commit for a
-  reproducible Job. Only the chill-accumulation chart curves and the TMP weight are computed
-  in-notebook, from the repo's thermal primitives.
+- **Forecasts come from tables.** The daily calculation run of
+  [`PhytechGit/almond_bloom_forecast`](https://github.com/PhytechGit/almond_bloom_forecast) (private) writes them with
+  `--databricks-mirror`; §4 reads `area_almond_bloom_results_history` and `area_almond_bloom_overlap_history` from
+  `results_schema` (default `prod.default`). The notebook doesn't run the model.
+  - This season: the latest calculation on or before the issue date, at most 7 days old (`MAX_CALC_AGE`). Areas without one
+    are skipped and listed.
+  - Past seasons: only those calculated on or after 1 April, so backfill the run once per past season, e.g.
+    `python run.py --calc-date 2026-04-30 --no-satellite --databricks-mirror`. Without past seasons there are no season
+    tabs, and titles give only the days to bloom. The run needs 3 earlier winters, so 2023 is the first season it can fill.
+- **Chill curves** are worked out in the notebook from Phytech's daily temperatures, because the tables hold no daily chill.
+  §4 prepares the weather as the run does (including the neighbor area it uses in place of a new weather station), so the
+  chill matches the forecast. The functions for this come from the same package, which §0 installs with
+  `%pip install --no-deps` and a GitHub token (`GITHUB_PAT`, from a Databricks secret).
 
 ### One-time setup
 1. GitHub PAT with read access to `PhytechGit` → `databricks secrets create-scope github` then
@@ -29,7 +30,6 @@ Databricks notebook that builds **one almond-bloom forecast report per Israeli c
   a new client). §3 names active almond clients that aren't on the list. `exclude_companies` drops companies,
   by default the trial, research and vendor accounts. Areas with no almond data in the 365 days
   before the issue date are skipped (`ACTIVE_DAYS` in §1) and listed in §3.
-- **Forecast** every almond area × season with the git IL model (50% bloom, 10–80% window, overlap).
 - **One report per client** — the client's almond areas become **tabs** in a single report; each
   area keeps its full interactive report (bloom timeline, chill-accumulation chart, variety chips,
   bee-hive window), DOM-isolated in its own frame.
@@ -50,5 +50,5 @@ All recipients are validated as Phytoweb users before publishing.
 3. Only after an explicit OK: `env = prod`, `send_to_grower = true`, `dry_run = false`.
 
 ## Widgets
-`env`, `dry_run`, `send_to_grower`, `extra_emails`, `issue_date`, `catalog`,
+`env`, `dry_run`, `send_to_grower`, `extra_emails`, `issue_date`, `catalog`, `results_schema`,
 `clients`, `exclude_companies`, `preview_reports` (reports drawn in §5; `0` is fastest).
