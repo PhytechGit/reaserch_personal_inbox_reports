@@ -388,7 +388,7 @@ def chill_requirements(aid, mks=("cp", "tmp")):
             CR[mk][cv] = float(np.mean(vals)) if vals else None
     return CR
 
-# ---- report title: "X days to bloom and Y chill units to gain" ----
+# ---- report title: "Y chill units short, X days to almond bloom on your orchard" (also the headline of the Phytoweb email) ----
 def bloom_headline(aid, CR):
     """What the title counts down to: the first variety to reach 50% bloom this season, and the chill portions that same
     variety still has to gain after the issue date (its requirement proxy minus the chill gained so far).
@@ -408,10 +408,10 @@ def bloom_headline(aid, CR):
 def headline_text(h):
     if h is None: return "Almond bloom forecast"
     if h["days"] <= 0: return "Your almonds are in bloom"
-    days = f"{h['days']} day{'' if h['days'] == 1 else 's'} to bloom"
+    days = f"{h['days']} day{'' if h['days'] == 1 else 's'} to almond bloom on your orchard"
     if h["gain"] is None: return days
-    if h["gain"] == 0: return f"{days}, chill requirement reached"
-    return f"{days} and {h['gain']} chill unit{'' if h['gain'] == 1 else 's'} to gain"
+    if h["gain"] == 0: return f"Chill requirement reached, {days}"
+    return f"{h['gain']} chill unit{'' if h['gain'] == 1 else 's'} short, {days}"
 
 def headline_note(h):
     """One line under the area report's title: which variety and numbers the title uses."""
