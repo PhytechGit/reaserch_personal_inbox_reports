@@ -388,7 +388,7 @@ def chill_requirements(aid, mks=("cp", "tmp")):
             CR[mk][cv] = float(np.mean(vals)) if vals else None
     return CR
 
-# ---- report title: "X days to bloom and Y chill units to gain" ----
+# ---- report title: "Y chill units short, X days to almond bloom on your orchard" (also the headline of the Phytoweb email) ----
 def bloom_headline(aid, CR):
     """What the title counts down to: the first variety to reach 50% bloom this season, and the chill portions that same
     variety still has to gain after the issue date (its requirement proxy minus the chill gained so far).
@@ -408,10 +408,10 @@ def bloom_headline(aid, CR):
 def headline_text(h):
     if h is None: return "Almond bloom forecast"
     if h["days"] <= 0: return "Your almonds are in bloom"
-    days = f"{h['days']} day{'' if h['days'] == 1 else 's'} to bloom"
+    days = f"{h['days']} day{'' if h['days'] == 1 else 's'} to almond bloom on your orchard"
     if h["gain"] is None: return days
-    if h["gain"] == 0: return f"{days}, chill requirement reached"
-    return f"{days} and {h['gain']} chill unit{'' if h['gain'] == 1 else 's'} to gain"
+    if h["gain"] == 0: return f"Chill requirement reached, {days}"
+    return f"{h['gain']} chill unit{'' if h['gain'] == 1 else 's'} short, {days}"
 
 def headline_note(h):
     """One line under the area report's title: which variety and numbers the title uses."""
@@ -959,7 +959,52 @@ def build_client_report(company_name, aids):
            f'<link href="https://fonts.googleapis.com/css2?family=Source+Sans+3:wght@400;600;700&display=swap" rel="stylesheet">'
            f'<style>{css}</style></head><body>{head}{radios}{tabsrow}'
            f'{resize}<div class="aframes">{frames}</div></body></html>')
-    return subject, doc
+    return subject, doc, parts[lead][0]
+
+# ---- the notification email Phytoweb sends for each report: its subject is the title, plus this text and image ----
+def email_text(h):
+    """The email's paragraph (Phytoweb allows 500 characters)."""
+    ask = "" if h is None or h["days"] <= 0 else "Which variety will open first, and when should the bees arrive? "
+    return ask + "See your orchard's bloom dates, and how this winter's chill compares with earlier years."
+
+def email_image(h):
+    """The email's image (JPEG, 1 MB at most): the blossom photo with this report's days to bloom and chill so far.
+    Just the photo if there is nothing to count, or if this environment can't draw on it."""
+    import base64, io
+    photo = base64.b64decode(HERO_B64)
+    if h is None: return photo
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+        W, H = 1040, 600                                                  # shown 520 px wide, so twice that for sharp screens
+        img = Image.open(io.BytesIO(photo)).convert("RGB")
+        img = img.resize((W, round(img.height * W / img.width))).crop((0, 0, W, H))
+        shade = Image.new("L", (1, H))                                    # dark towards the bottom, behind the text
+        for y in range(H): shade.putpixel((0, y), int(225 * min(1, max(0, (y - 230) / 200))))
+        img.paste((16, 22, 16), (0, 0, W, H), shade.resize((W, H)))
+        d = ImageDraw.Draw(img)
+        def text(x, y, t, size, fill="#ffffff", anchor="ls", bold=1):
+            d.text((x, y), t, font=ImageFont.load_default(size), fill=fill, anchor=anchor, stroke_width=bold, stroke_fill=fill)
+        if h["days"] <= 0:
+            text(44, 540, "Your almonds are in bloom", 68, bold=2)
+        else:
+            top = 440 if h["gain"] is not None else 540
+            n = str(h["days"])
+            text(44, top, n, 150, bold=4)
+            x = 44 + d.textlength(n, font=ImageFont.load_default(150)) + 26
+            text(x, top - 58, "day" if h["days"] == 1 else "days", 50)
+            text(x, top, "to almond bloom", 50)
+            if h["gain"] is not None:                                     # chill bar: gained so far, out of what bloom needs
+                L, R, share = 44, W - 44, max(0.0, min(1.0, h["have"] / h["need"])) if h["need"] > 0 else 1.0
+                short = f"{h['gain']} chill unit{'' if h['gain'] == 1 else 's'} short" if h["gain"] else "Chill requirement reached"
+                text(L, 500, "Winter chill", 32, bold=0)
+                text(R, 500, short, 32, "#ffd0dc" if h["gain"] else "#b9f0c0", "rs")
+                d.rounded_rectangle((L, 522, R, 550), 14, fill="#5a615a")
+                if share > 0: d.rounded_rectangle((L, 522, L + max(28, share * (R - L)), 550), 14, fill="#f48fb1")
+        out = io.BytesIO(); img.save(out, "JPEG", quality=86)
+        return out.getvalue()
+    except Exception as e:
+        print(f"⚠ email image: using the plain photo ({type(e).__name__}: {e})")
+        return photo
 
 _t0 = time.time()
 CLIENT_REPORTS = []     # [{company_id, company_name, area_ids, subject, html}]
@@ -967,16 +1012,19 @@ for c in CLIENTS:
     aids = [a for a in c["area_ids"] if area_reports.get(a)]
     if not aids:
         continue
-    subj, doc = build_client_report(c["company_name"], aids)
+    subj, doc, headline = build_client_report(c["company_name"], aids)
     CLIENT_REPORTS.append({"company_id": c["company_id"], "company_name": c["company_name"],
-                           "area_ids": aids, "subject": subj, "html": doc})
+                           "area_ids": aids, "subject": subj, "html": doc,
+                           "email_text": email_text(headline), "email_image": email_image(headline)})
 print(f"{len(CLIENT_REPORTS)} client report(s) built in {time.time() - _t0:.1f} s")
 for r in CLIENT_REPORTS:
     print(f"  • {r['company_name']}: {r['subject']} · {len(r['area_ids'])} area(s), {len(r['html'])/1024:.0f} KB")
 # Previews are heavy to draw (about 0.4 MB per area, sent to the browser), so the preview_reports widget limits them.
 # The smallest reports are shown; to preview a specific client, pick it in the clients widget.
+import base64
 for r in sorted(CLIENT_REPORTS, key=lambda r: len(r["html"]))[:PREVIEW_REPORTS]:
-    print(f"preview: {r['company_name']}")
+    print(f"preview: {r['company_name']} (email image, then the report)")
+    displayHTML('<img width="520" src="data:image/jpeg;base64,' + base64.b64encode(r["email_image"]).decode() + '">')
     displayHTML(r["html"])
 
 # COMMAND ----------
@@ -1022,6 +1070,29 @@ if missing:
 import sys
 sys.path.append("/Workspace/Shared/report_publisher")
 from publisher import publish_report
+import requests
+
+PUBLISH_API = {"dev": "https://api.dev.phytech.com/api/v2/published_reports.json",
+               "prod": "https://api.phytech.com/api/v2/published_reports.json"}
+
+def publish_with_teaser(r, recipients):
+    """Checks the report with the shared helper, then publishes it with its own email subject, text and image. The helper has
+    no parameters for those three, so the publish itself is sent here, to the same API with the same token."""
+    title = r["subject"] if ENV == "prod" else f"[DEV TEST] {r['subject']}"
+    attachment = (f"Almond bloom forecast — {r['company_name']}.html", r["html"], "text/html")                 # >=1 file required
+    checked = publish_report(title=r["subject"], body_html=r["html"], recipients=recipients, attachments=[attachment],
+                             env=ENV, dry_run=True)
+    if DRY_RUN: return checked
+    field = lambda k: f"published_report[{k}]"
+    data = [(field("title"), title), (field("body"), r["html"]), (field("email_subject"), title[:150]),
+            (field("email_teaser"), r["email_text"][:500])] + [(field("recipient_emails") + "[]", e) for e in recipients]
+    files = [(field("attachments") + "[]", (attachment[0], r["html"].encode("utf-8"), attachment[2])),
+             (field("email_teaser_image"), ("almond-bloom.jpg", r["email_image"], "image/jpeg"))]
+    token = dbutils.secrets.get("phytoweb", f"reports_token_{ENV}")                                             # never print it
+    resp = requests.post(PUBLISH_API[ENV], headers={"Authorization": f"Bearer {token}"}, data=data, files=files, timeout=120)
+    if not resp.ok:
+        raise RuntimeError(f"Publishing failed [{resp.status_code}]: {resp.text[:500]}")
+    return f"PUBLISHED -> report id {resp.json()['published_report']['id']}"
 
 # One client's failure doesn't stop the others. Clients already published to prod in this session are
 # skipped on a re-run, so no grower gets the same report twice (restarting Python clears this memory).
@@ -1035,20 +1106,16 @@ for r in CLIENT_REPORTS:
     recips = [e for e in CLIENT_RECIPIENTS[r["company_id"]] if e in known]
     if not recips:
         print(f"skip {name}: no valid Phytoweb recipients"); continue
-    def _publish(to):
-        return publish_report(title=r["subject"], body_html=r["html"], recipients=to,
-                              attachments=[(f"Almond bloom forecast — {name}.html", r["html"], "text/html")],   # >=1 file required
-                              env=ENV, dry_run=DRY_RUN)
     try:
         try:
-            res = _publish(recips)
+            res = publish_with_teaser(r, recips)
         except Exception as e:                             # Phytoweb rejects the whole call if it doesn't know one address
             unknown = [x for x in recips if x in str(e).lower()] if "recipients not found" in str(e).lower() else []
             recips = [x for x in recips if x not in unknown]
             if not unknown or not recips:
                 raise
             print(f"⚠ {name}: Phytoweb {ENV} doesn't know {unknown}; publishing to the others")
-            res = _publish(recips)
+            res = publish_with_teaser(r, recips)
     except Exception as e:
         failed.append(name); print(f"✗ {name}: {str(e)[:300]}"); continue
     if not DRY_RUN:
