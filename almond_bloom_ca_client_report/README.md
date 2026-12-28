@@ -25,6 +25,14 @@ from there, which works on serverless. Never type the token in the notebook.
 | `send_to_grower` default | on | off |
 | Past seasons | full-season weather | same, labelled as model estimates |
 
+## Title
+Each report has its own title, e.g. "50 days to bloom and 33 chill units to gain", counted from the issue date.
+- Days: to 50% bloom of the first of the area's recorded varieties.
+- Chill: the chill portions that variety usually has by bloom (mean of past winters, without winters with faulty
+  temperatures), minus this season's so far. This is not
+  a chill requirement; the California model has none.
+- With several areas, the title and the opening tab follow the area that blooms first. Every area shows its own title.
+
 ## Varieties
 - A report opens on every almond variety ever recorded in Phytech on the area's current plots.
 - Phytech records the variety of the monitored trees, so pollinizers are often missing. **+ Add other varieties** in the

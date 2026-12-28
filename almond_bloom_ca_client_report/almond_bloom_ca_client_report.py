@@ -385,21 +385,61 @@ def _season_th(aid, s):
         except Exception: _TH[k] = None
     return _TH[k]
 
+MIN_WINTER_CP = 25     # chill portions by 15 March; real almond winters give 40-90, so less means faulty temperatures
+
 def chill_at_bloom(aid, mks):
-    """Per variety and chill model: mean chill accumulated by the variety's estimated 50% bloom over the past seasons.
-    A description of past seasons, not a chill requirement (the California model has none per variety)."""
+    """Per variety and chill model: mean chill accumulated by the variety's 50% bloom over the past winters. A winter with
+    no bloom estimate of its own (the area's first) is read at this season's forecast date. Winters with faulty
+    temperatures are left out. A description of past winters, not a chill requirement (the California model has none)."""
     seasons = []                                           # (thermal series, {cultivar: 50%-bloom doy}), read once per season
-    for s in sorted(area_reports[aid]):
-        th = _season_th(aid, s) if s != CURRENT_SEASON else None
-        if th is None or not len(th["doy"]): continue
-        fc = area_reports[aid][s]["fc"]
-        seasons.append((th, {cv: (_d(b) - dt.date(s, 1, 1)).days + 1 for cv, b in zip(fc.cultivar, fc.bloom_50_likely)}))
+    doys = lambda s: {cv: (_d(b) - dt.date(s, 1, 1)).days + 1 for cv, b in
+                      zip(area_reports[aid][s]["fc"].cultivar, area_reports[aid][s]["fc"].bloom_50_likely)}
+    for s in range(CURRENT_SEASON - 7, CURRENT_SEASON):
+        th = _season_th(aid, s)
+        if th is None or not len(th["doy"]) or th["doy"][0] > -55 or th["doy"][-1] < 60: continue    # not a full winter
+        if th["cp"][-1] < MIN_WINTER_CP: continue
+        seasons.append((th, doys(s if s in area_reports[aid] else CURRENT_SEASON)))
     CB = {mk: {} for mk in mks}
     for cv in area_reports[aid][CURRENT_SEASON]["fc"].cultivar:
         for mk in mks:
             vals = [float(th[mk][min(int(np.searchsorted(th["doy"], b[cv])), len(th[mk]) - 1)]) for th, b in seasons if cv in b]
             CB[mk][cv] = float(np.mean(vals)) if vals else None
     return CB
+
+# ---- report title: "X days to bloom and Y chill units to gain" ----
+def bloom_headline(aid, CB):
+    """What the title counts down to: the first of the area's own varieties to reach 50% bloom this season, and the chill
+    portions still to gain before the chill that variety usually has by bloom (mean of past seasons, chill_at_bloom).
+    `gain` is None if the chill can't be compared."""
+    own = [r for r in area_reports[aid][CURRENT_SEASON]["fc"].itertuples() if r.cultivar in own_varieties(aid)]
+    first = min(own, key=lambda r: (_d(r.bloom_50_likely), r.cultivar))
+    h = {"cultivar": first.cultivar, "n": len(own), "bloom": _d(first.bloom_50_likely),
+         "days": (_d(first.bloom_50_likely) - ISSUE).days, "over": ISSUE > max(_d(r.bloom_80_likely) for r in own),
+         "need": CB.get("cp", {}).get(first.cultivar), "have": None, "gain": None}
+    th, issue_doy = _season_th(aid, CURRENT_SEASON), (ISSUE - dt.date(CURRENT_SEASON, 1, 1)).days + 1
+    if th is not None and h["need"] is not None:
+        i = int(np.searchsorted(th["doy"], issue_doy, side="right")) - 1      # last day up to the issue date
+        if i >= 0 and issue_doy - th["doy"][i] <= 3:                          # older chill would overstate what is missing
+            h["have"] = float(th["cp"][i])
+            h["gain"] = max(0, int(np.ceil(h["need"] - h["have"])))
+    return h
+
+def headline_text(h):
+    if h["over"]: return "Almond bloom is over for this season"
+    if h["days"] <= 0: return "Your almonds are in bloom"
+    days = f"{h['days']} day{'' if h['days'] == 1 else 's'} to bloom"
+    if h["gain"] is None: return days
+    if h["gain"] == 0: return f"{days}, usual chill reached"
+    return f"{days} and {h['gain']} chill unit{'' if h['gain'] == 1 else 's'} to gain"
+
+def headline_note(h):
+    """One line saying which variety and numbers the title uses."""
+    who = ("this area" if h["cultivar"] == BLOCK_LABEL else h["cultivar"] if h["n"] == 1
+           else f"the first variety, {h['cultivar']}")
+    note = f"Counted to 50% bloom of {who} (about {_lab(h['bloom'])})"
+    if h["have"] is not None:
+        note += f". Chill so far: {h['have']:.1f} chill portions (CP); usual by bloom: {h['need']:.1f}"
+    return f"{note}, as of {_lab(ISSUE)}."
 
 # ---- chill accumulation chart: all seasons overlaid; the selected season bold, the rest shaded ----
 CHILL_WINDOW = (-60, 74)                                                 # 1 Nov → 15 Mar
@@ -782,7 +822,7 @@ HERO_B64 = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAYEBAUEBAYFBQUGBgYHCQ4JCQgICRINDQoO
 
 import html as _html
 
-def build_report(aid):
+def build_report(aid, show_title=True):
     """One self-contained HTML report for a single area: a chill-accumulation chart (all seasons overlaid,
     the selected season bold, chill-model toggle) + per-season bloom timeline; viewer toggles varieties and season."""
     tabs = sorted(area_reports[aid])              # ascending → same left-to-right direction as the date axis
@@ -865,10 +905,13 @@ def build_report(aid):
                    f'<span class="cl"><i class="dash" style="border-color:{CHILL_PURPLE}"></i>current-season forecast</span>'
                    f'<span class="cl"><i class="dot" style="background:#8a8a8e"></i>variety · bloom date and usual chill by bloom</span>'
                    f'<span class="cl"><i class="band" style="background:#f2b705"></i>bee / pollination window</span></div></div>')) if charts else ""
+    head = bloom_headline(aid, CR)
+    title = f"<h1>{headline_text(head)}</h1>" if show_title else ""      # with one area, the page header already says it
     html = f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>Almond bloom forecast · {name}</title>
 <link href="https://fonts.googleapis.com/css2?family=Source+Sans+3:wght@400;600;700&display=swap" rel="stylesheet">
 <style>{css}</style></head><body><div class="wrap">
+{title}<div class="sub">{headline_note(head)}</div>
 <div class="canote"><b>Early version of the California model.</b> Use these dates as a guide and check bloom in the field, especially before setting hive dates. The likely date can move by a week or more as the season's weather comes in.</div>
 {checks}{cmradios}{radios}{viewradios}{scmpchecks}
 {viewtabs}
@@ -878,28 +921,27 @@ def build_report(aid):
 <div class="panels">{panels}</div>
 <div class="foot">{foot}</div>
 </div>{JS}{beejs}{SIZE_JS}</body></html>"""
-    return html
+    return head, html
 
 # one report PER CLIENT, aggregating the client's almond areas as tabs (each area's full
 # interactive report is embedded in its own iframe, so the areas never collide)
-def _client_teaser(n_areas):
-    return "🌸 Bloom watch — when your almonds will flower this season" if n_areas == 1 \
-        else f"🌸 Bloom watch — when your {n_areas} almond orchards will flower this season"
-
 def _attr(h):
     """HTML as a single-quoted attribute: the pages are full of double quotes, so escaping only & and ' keeps them small."""
     return "'" + h.replace("&", "&amp;").replace("'", "&#39;") + "'"
 
 def build_client_report(company_name, aids):
     aids = [a for a in aids if area_reports.get(a)]                 # only areas that produced a forecast
-    parts = [build_report(a) for a in aids]                         # one HTML page per area
-    subject = _client_teaser(len(aids))
-    radios = "".join(f'<input class="atabr" type="radio" name="atab" id="atab-{a}" {"checked" if i==0 else ""}>'
+    parts = [build_report(a, show_title=len(aids) > 1) for a in aids]   # [(headline, HTML page)] per area
+    # The title the grower sees in the Personal Area. With several areas it follows the one that blooms first, and the
+    # report opens on that area so the numbers match.
+    lead = min(range(len(aids)), key=lambda i: parts[i][0]["days"])
+    subject = headline_text(parts[lead][0])
+    radios = "".join(f'<input class="atabr" type="radio" name="atab" id="atab-{a}" {"checked" if i==lead else ""}>'
                      for i, a in enumerate(aids))
     labs = "".join(f'<label class="atab" for="atab-{a}" dir="ltr"><bdi>{_html.escape(AREA_NAME.get(a, f"area {a}"))}</bdi></label>'
                    for a in aids)
     frames = "".join(f'<iframe class="aframe aframe-{a}" srcdoc={_attr(h)}></iframe>'
-                     for h, a in zip(parts, aids))
+                     for (_, h), a in zip(parts, aids))
     showcss = "".join(f"#atab-{a}:checked~.aframes .aframe-{a}{{display:block}} "
                       f"#atab-{a}:checked~.atabs label[for='atab-{a}']{{background:#0a6b3b;color:#fff;border-color:#0a6b3b}} "
                       for a in aids)
@@ -917,9 +959,11 @@ def build_client_report(company_name, aids):
            ".aframes{padding:0}.aframe{display:none;width:100%;border:0;background:#fff;min-height:480px}"
            f"{showcss}"
            "@media(max-width:600px){.chead{flex-wrap:wrap;gap:8px;padding:12px 14px}.chead h1{font-size:17px}.hero{height:120px}}")
+    lead_name = _html.escape(AREA_NAME.get(aids[lead], f"area {aids[lead]}"))
+    first = f"First to bloom: <bdi>{lead_name}</bdi><br>" if n > 1 else ""
     logo = f'<img src="data:image/png;base64,{LOGO_B64}" alt="Phytech">'
-    head = (f'<div class="chead">{logo}<div><h1 dir="ltr"><bdi>Almond bloom forecast · {_html.escape(company_name)}</bdi></h1>'
-            f'<div class="meta">{n} {areaword} · as of {_lab(ISSUE)}, {ISSUE.year}</div></div></div>'
+    head = (f'<div class="chead">{logo}<div><h1>{subject}</h1>'
+            f'<div class="meta" dir="ltr">{first}Almond bloom forecast · <bdi>{_html.escape(company_name)}</bdi> · {n} {areaword} · as of {_lab(ISSUE)}, {ISSUE.year}</div></div></div>'
             f'<img class="hero" src="data:image/jpeg;base64,{HERO_B64}" alt="Almond blossom">')
     # each frame is as tall as the area report inside it says it is (SIZE_JS)
     resize = ("<script>window.addEventListener('message',function(e){"
@@ -949,7 +993,7 @@ for r in CLIENT_REPORTS:
         print(f"⚠ {r['company_name']}: {r['mb']:.1f} MB (body + attachment), may exceed the {MAX_MB} MB limit; check its dry run in §7")
 print(f"{len(CLIENT_REPORTS)} client report(s) built in {time.time() - _t0:.1f} s")
 for r in CLIENT_REPORTS:
-    print(f"  • {r['company_name']}: {len(r['area_ids'])} area(s), {len(r['html'])/1024:.0f} KB")
+    print(f"  • {r['company_name']}: {r['subject']} · {len(r['area_ids'])} area(s), {len(r['html'])/1024:.0f} KB")
 # Previews are heavy to draw (sent to the browser), so the preview_reports widget limits them.
 # The smallest reports are shown; to preview a specific client, pick it in the clients widget.
 for r in sorted(CLIENT_REPORTS, key=lambda r: len(r["html"]))[:PREVIEW_REPORTS]:
