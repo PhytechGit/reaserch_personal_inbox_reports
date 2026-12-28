@@ -388,14 +388,15 @@ def chill_requirements(aid, mks=("cp", "tmp")):
             CR[mk][cv] = float(np.mean(vals)) if vals else None
     return CR
 
-# ---- report title: "Chill at Y% of target, X days to almond bloom on your orchard" (also the headline of the Phytoweb email) ----
+# ---- report title: "Chill at Y% of target, X days to almond bloom in <area>" (also the headline of the Phytoweb email) ----
 def bloom_headline(aid, CR):
     """What the title counts down to: the first variety to reach 50% bloom this season, and the chill portions that same
     variety still has to gain after the issue date (its requirement proxy minus the chill gained so far).
     None if the area has no current-season forecast; `gain` is None if the chill can't be compared."""
     if CURRENT_SEASON not in area_reports[aid]: return None
     first = min(area_reports[aid][CURRENT_SEASON]["fc"].itertuples(), key=lambda r: (_d(r.bloom_50_likely), r.cultivar))
-    h = {"cultivar": first.cultivar, "bloom": _d(first.bloom_50_likely), "days": (_d(first.bloom_50_likely) - ISSUE).days,
+    h = {"area": " ".join(str(AREA_NAME.get(aid) or "your orchard").split()), "cultivar": first.cultivar,
+         "bloom": _d(first.bloom_50_likely), "days": (_d(first.bloom_50_likely) - ISSUE).days,
          "need": CR.get("cp", {}).get(first.cultivar), "have": None, "gain": None, "pct": None}
     th, issue_doy = _season_th(aid, CURRENT_SEASON), (ISSUE - dt.date(CURRENT_SEASON, 1, 1)).days + 1
     if th is not None and h["need"] is not None:
@@ -406,10 +407,12 @@ def bloom_headline(aid, CR):
             h["pct"]  = math.floor(100 * h["have"] / h["need"]) if h["gain"] else 100       # rounded down: never 100% while short
     return h
 
-def headline_text(h):
+def headline_text(h, name=True):
+    """The title. `name=False` leaves the area name out, for the page header, which already shows it under the title."""
     if h is None: return "Almond bloom forecast"
-    if h["days"] <= 0: return "Your almonds are in bloom"
-    days = f"{h['days']} day{'' if h['days'] == 1 else 's'} to almond bloom on your orchard"
+    if h["days"] <= 0: return f"Almonds are in bloom in {h['area']}" if name else "Your almonds are in bloom"
+    where = f"in {h['area']}" if name else "on your orchard"
+    days = f"{h['days']} day{'' if h['days'] == 1 else 's'} to almond bloom {where}"
     if h["gain"] is None: return days
     if h["gain"] == 0: return f"Chill requirement reached, {days}"
     return f"Chill at {h['pct']}% of target, {days}"
@@ -663,7 +666,7 @@ CSS_STATIC = """*{box-sizing:border-box}body{margin:0;background:#f3f4f5;color:#
 .herobadge img{height:22px;display:block}
 @media(max-width:600px){
 .wrap{padding:14px 12px 30px}
-.herophoto{height:150px}.herobadge img{height:19px}.herotext h1{font-size:22px}.herotext{padding:13px 15px}
+.herophoto{height:200px}.herobadge img{height:19px}.herotext h1{font-size:22px}.herotext{padding:13px 15px}
 .sub{font-size:15px}
 .card{padding:15px 13px}.ah .nm{font-size:18.5px}.chill{gap:10px;font-size:15px}
 .vrow,.tlax{grid-template-columns:76px 1fr}.tlband{left:76px}.vtip{left:76px}
@@ -885,7 +888,7 @@ def build_report(aid):
     viewradios ='<input class="vw" type="radio" name="view" id="vw-bloom" checked><input class="vw" type="radio" name="view" id="vw-chill">'
     viewtabs = '<div class="viewtabs"><label class="vwt" for="vw-bloom">Bloom timeline</label><label class="vwt" for="vw-chill">Chill accumulation</label></div>'
     head = bloom_headline(aid, CR)
-    title = headline_text(head)
+    title = headline_text(head, name=False)
     chartblk = ((f'<div class="csec"><div class="clab">Chill accumulation · 1 Nov → 1 Mar</div>'
                  f'<div class="csub">The current season ({CURRENT_SEASON}) is always bold; earlier seasons are shaded — pick which to include below. Current season is solid to the issue date, dashed = forecast. Each dot = a variety at its bloom date (×) and chill requirement (y) for the current season (ⓘ for values). The amber band marks the bee / pollination window (hives in → out).</div>'
                  f'<div class="cmtabs">{cmlabels}{infochips}</div>')
@@ -960,13 +963,23 @@ def build_client_report(company_name, aids):
            f'<link href="https://fonts.googleapis.com/css2?family=Source+Sans+3:wght@400;600;700&display=swap" rel="stylesheet">'
            f'<style>{css}</style></head><body>{head}{radios}{tabsrow}'
            f'{resize}<div class="aframes">{frames}</div></body></html>')
-    return subject, doc, parts[lead][0]
+    return subject, doc, [parts[lead][0]] + [p[0] for i, p in enumerate(parts) if i != lead]
 
 # ---- the notification email Phytoweb sends for each report: its subject is the title, plus this text and image ----
-def email_text(h):
-    """The email's paragraph (Phytoweb allows 500 characters)."""
-    ask = "" if h is None or h["days"] <= 0 else "Which variety will open first, and when should the bees arrive? "
-    return ask + "See your orchard's bloom dates, and how this winter's chill compares with earlier years."
+def email_text(headlines):
+    """The email's paragraph. With several areas, one line for each, in bloom order (Phytoweb allows 500 characters)."""
+    first, areas = headlines[0], sorted((h for h in headlines if h), key=lambda h: h["days"])
+    ask = "" if first is None or first["days"] <= 0 else "Which variety will open first, and when should the bees arrive? "
+    out = ask + "See your orchard's bloom dates, and how this winter's chill compares with earlier years."
+    if len(areas) < 2: return out
+    out += "\n"
+    for n, h in enumerate(areas):
+        when = "in bloom" if h["days"] <= 0 else f"{h['days']} day{'' if h['days'] == 1 else 's'} to bloom"
+        chill = "" if h["pct"] is None or h["days"] <= 0 else ", chill requirement reached" if not h["gain"] else f", chill at {h['pct']}% of target"
+        line = f"\n{h['area'][:60]}\u200e: {when}{chill}"                    # \u200e keeps the order right after a Hebrew name
+        if len(out) + len(line) > 470: return out + f"\nand {len(areas) - n} more"
+        out += line
+    return out
 
 def email_image(h):
     """The email's image (JPEG, 1 MB at most): the blossom photo with this report's days to bloom and chill so far.
@@ -1013,10 +1026,10 @@ for c in CLIENTS:
     aids = [a for a in c["area_ids"] if area_reports.get(a)]
     if not aids:
         continue
-    subj, doc, headline = build_client_report(c["company_name"], aids)
+    subj, doc, headlines = build_client_report(c["company_name"], aids)
     CLIENT_REPORTS.append({"company_id": c["company_id"], "company_name": c["company_name"],
                            "area_ids": aids, "subject": subj, "html": doc,
-                           "email_text": email_text(headline), "email_image": email_image(headline)})
+                           "email_text": email_text(headlines), "email_image": email_image(headlines[0])})
 print(f"{len(CLIENT_REPORTS)} client report(s) built in {time.time() - _t0:.1f} s")
 for r in CLIENT_REPORTS:
     print(f"  • {r['company_name']}: {r['subject']} · {len(r['area_ids'])} area(s), {len(r['html'])/1024:.0f} KB")
